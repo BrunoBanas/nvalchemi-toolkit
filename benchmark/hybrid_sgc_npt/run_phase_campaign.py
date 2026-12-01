@@ -609,8 +609,9 @@ def melt_fresh(data, model, hot_T: float, T: float, ps: float, device):
         pressure_coupling="isotropic",
         hooks=npt_wrap_hooks(),
     )
-    with md:
-        md.run(batch, n_steps=max(1, round(ps * 1000 / 1.5)))
+    # On the caller's stream: ``with md:`` would leave the velocity rescale
+    # below racing MD's private CUDA stream.
+    md.run(batch, n_steps=max(1, round(ps * 1000 / 1.5)))
     batch.velocities = batch.velocities * math.sqrt(T / hot_T)
     out = batch.to_data_list()[0]
     sf = solid_fraction(out)
@@ -689,7 +690,10 @@ def finish_step(
                 {
                     "run_id": rid,
                     "temperature_K": w.T,
-                    "chemical_potentials_ev": {SPECIES_SYMBOLS[0]: 0.0, SPECIES_SYMBOLS[1]: mu},
+                    "chemical_potentials_ev": {
+                        SPECIES_SYMBOLS[0]: 0.0,
+                        SPECIES_SYMBOLS[1]: mu,
+                    },
                     "delta_mu_ref_eV": w.ref,
                     "delta_mu_excess_eV": mu - w.ref,
                     "n_blocks": len(w.x),
@@ -880,9 +884,7 @@ def run(spec: dict, out: Path, model, device, settings: str) -> int:
         pure/probe dmu that many kT_m beyond the solvus dmu extrapolated (linearly, end segment)
         to melt_T: below it for host A (less B), above it for host B.
         """
-        src = json.loads(
-            (out / "traces" / t["cross_from"] / "trace.json").read_text()
-        )
+        src = json.loads((out / "traces" / t["cross_from"] / "trace.json").read_text())
         pts = sorted((float(p["T"]), float(p["mu"])) for p in src.get("points", []))
         if len(pts) < 2:
             raise RuntimeError(

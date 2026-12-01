@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import weakref
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -219,6 +220,31 @@ class Kawasaki(_PairSwapMonteCarlo):
         """
         super().synchronize(batch)
         self._build_proposal_graph(batch)
+
+    def refresh_energy(self, batch: Batch) -> None:
+        """Re-evaluate the current energy and rebuild the proposal graph.
+
+        The :meth:`synchronize` counterpart for a re-evaluated baseline: after
+        positions change (e.g. an MD block), proposals must use the new
+        neighbours, not the pairs cached from the old geometry.
+        """
+        super().refresh_energy(batch)
+        self._build_proposal_graph(batch)
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Restore state and drop the cached proposal graph.
+
+        The restored configuration may have other positions than the one the
+        graph was built on, so the next step rebuilds it.
+
+        Parameters
+        ----------
+        state
+            The mapping previously returned by :meth:`state_dict`.
+        """
+        super().load_state_dict(state)
+        self._edges = None
+        self._graph_batch = None
 
     def _unlike_counts(self, batch: Batch) -> tuple[torch.Tensor, torch.Tensor]:
         """Return per-edge unlike-species flags and their per-graph counts.

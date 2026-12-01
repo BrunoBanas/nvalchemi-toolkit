@@ -187,7 +187,9 @@ def _data_from_arrays(
         )
     else:
         v = torch.as_tensor(velocities, dtype=data.positions.dtype, device=device)
-    data.velocities = v - v.mean(dim=0, keepdim=True)
+    # Zero the centre-of-mass momentum (mass-weighted, not the mean velocity).
+    mass = data.atomic_masses[:, None].to(v.dtype)
+    data.velocities = v - (mass * v).sum(dim=0, keepdim=True) / mass.sum()
     data.forces = torch.zeros_like(data.positions)
     data.energy = torch.zeros(1, 1, device=device)
     data.stress = torch.zeros(1, 3, 3, device=device)

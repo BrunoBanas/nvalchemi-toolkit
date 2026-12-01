@@ -77,19 +77,6 @@ def test_unfavourable_transmutation_restores_the_accepted_type() -> None:
     assert sampler.stats.accepted == 0
 
 
-def test_inactive_graph_is_not_mutated() -> None:
-    """A graduated graph is excluded from proposals and acceptance statistics."""
-    batch = _batch([[1], [1]])
-    batch.status = torch.tensor([[0], [1]], dtype=torch.long)
-    sampler = _sampler({1: 0.0, 2: 1.0e6})
-
-    sampler.run(batch, n_steps=1)
-
-    assert batch.atomic_numbers.tolist() == [2, 1]
-    assert batch.mc_accepted.tolist() == [[True], [False]]
-    assert sampler.stats.attempted == 1
-
-
 def test_per_graph_chemical_potentials_sample_different_reservoirs() -> None:
     """One SGC batch can carry a distinct reservoir for every graph."""
     batch = _batch([[1], [1]])

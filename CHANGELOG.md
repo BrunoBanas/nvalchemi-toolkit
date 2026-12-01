@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+### Fixed (ported from the upstream PR branches)
+
+- Monte Carlo velocities follow the atoms and conserve each system's total
+  momentum. Swaps (`Kawasaki`, `NonlocalSwap`, `RelaxedSwap`, `NCMCSwap`)
+  exchange the two atoms' velocities with their species, conserving kinetic
+  energy and momentum exactly; `NCMCSwap` no longer redraws them.
+  Transmutations (`SGC`, `VCSGC`) rescale the atom's velocity by
+  `sqrt(m_old / m_new)` (same kinetic energy), then remove the momentum change
+  uniformly from the system's atoms. Before, velocities were left unchanged
+  while the mass changed, which biased the MD that followed and let the
+  centre-of-mass momentum drift.
+- Monte Carlo masses: the species-to-mass lookup is per system, so a custom
+  mass in one system no longer reaches another.
+- Monte Carlo restarts: `state_dict` / `load_state_dict` carry the generator
+  state, the mass lookup and the acceptance counters (also through an
+  immediate re-save), and restoring drops the cached acceptance baseline;
+  a restored run continues exactly as an uninterrupted one.
+- `Kawasaki.refresh_energy` rebuilds the proposal graph, like `synchronize`.
+- `FusedStage`: a graph leaving a Monte Carlo sub-stage after a rejected trial
+  is re-primed before its first MD update instead of carrying the undone
+  trial's forces (`BaseDynamics._stale_on_exit`).
+- `HybridMCMD`: zero-step MD blocks (the initial evaluation and `md_steps=0`)
+  run MD's admission and compute hooks, so neighbour-list models work from a
+  fresh batch; `run` stays on the caller's CUDA stream, so the returned batch
+  is ready for it.
+- `CampaignSpec.delta_mu_scan_runs(start_after=...)` also gates the branch
+  seeds.
+- UMA: a `backbone.moe_layer_type` in `overrides` goes through the same safety
+  checks as the `moe_layer_type` argument.
+- UMA domain decomposition handles the per-layer charge/spin channel balancing
+  of UMA 1.2+ checkpoints (`charge_balanced_channels`, e.g. `uma-s-1p2p1`):
+  channel sums and atom counts now cover owned atoms only and are all-reduced
+  across ranks. Before, UMA 1.2+ checkpoints gave wrong energies and forces
+  under domain decomposition.
+
 ### Added
 
 - MC method variants for equilibration-cost comparisons against hybrid MC-MD:

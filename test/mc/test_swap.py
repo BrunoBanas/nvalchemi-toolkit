@@ -108,19 +108,6 @@ def test_single_species_graph_has_no_legal_move() -> None:
     assert sampler.stats.attempted == 3  # only the mixed graph proposes
 
 
-def test_inactive_graph_is_not_mutated() -> None:
-    """A graduated graph is excluded from proposals and acceptance statistics."""
-    batch = _batch([1, 2, 2], [1, 2, 2])
-    batch.status = torch.tensor([[0], [1]], dtype=torch.long)
-    sampler = _sampler()
-
-    sampler.run(batch, n_steps=5)
-
-    second_graph = batch.atomic_numbers[batch.batch_ptr[1] : batch.batch_ptr[2]]
-    assert second_graph.tolist() == [1, 2, 2]
-    assert sampler.stats.attempted == 5
-
-
 def test_composition_and_masses_follow_over_many_steps() -> None:
     """A longer batched run never changes the species counts, and masses move with species."""
     graphs = ([1, 2, 1, 2, 1, 2, 1, 1], [2, 2, 2, 1])

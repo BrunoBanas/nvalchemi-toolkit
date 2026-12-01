@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import weakref
 from abc import abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -88,12 +89,13 @@ def _swap_pairs(
     second: torch.Tensor,
     swap: torch.Tensor,
 ) -> None:
-    """Exchange ``numbers[first]`` and ``numbers[second]`` where *swap* is set.
+    """Exchange rows ``numbers[first]`` and ``numbers[second]`` where *swap* is set.
 
     One pair per graph, so indices never collide; unswapped pairs are rewritten
     with their own values.
     """
     first_z, second_z = numbers[first], numbers[second]
+    swap = swap.reshape(-1, *([1] * (numbers.ndim - 1)))  # broadcast over rows
     numbers[first] = torch.where(swap, second_z, first_z)
     numbers[second] = torch.where(swap, first_z, second_z)
 
@@ -122,11 +124,30 @@ class BaseMonteCarlo(BaseDynamics):
     Atomic masses always follow the species. Every accepted move that changes
     an atom's type also sets that atom's ``atomic_masses`` entry to the mass of
     its new species, so any dynamics run afterwards (e.g. alternating MC and
-    MD blocks) integrates each atom with the right mass. The
-    per-species masses are taken from the batch the first time the sampler sees
-    it (so custom masses, e.g. a deuterium mass for H, are kept and move with
-    the species); a species absent from that batch uses the periodic-table mass.
-    Masses are only touched where the species changed.
+    MD blocks) integrates each atom with the right mass. The per-species
+    masses are taken from each graph the first time the sampler sees the batch
+    (so custom masses, e.g. a deuterium mass for H, are kept and move with the
+    species, and never cross into another graph); a species absent from a
+    graph uses the periodic-table mass. Masses are only touched where the
+    species changed.
+
+    Velocities, when the batch has them, follow the atoms and conserve each
+    graph's total momentum. In a swap the two atoms exchange velocities with
+    their species, as if they had traded places: kinetic energy, momentum and
+    the Maxwell-Boltzmann distribution are all unchanged. A transmutation
+    rescales the atom's velocity by :math:`\sqrt{m_\text{old}/m_\text{new}}`,
+    keeping its kinetic energy (a Maxwell-Boltzmann velocity for the old mass
+    becomes one for the new mass), then removes the resulting momentum change
+    uniformly from the graph's atoms. That changes the kinetic energy by
+    :math:`O(k_BT/N)`, which the next thermostatted MD block absorbs; without
+    it the centre-of-mass momentum would random-walk, and a momentum-conserving
+    thermostat (Nose-Hoover) would never remove that drift.
+
+    :meth:`state_dict` includes the proposal/acceptance generator's state, the
+    per-graph mass lookup and the acceptance counters, so a run restored with
+    :meth:`load_state_dict` continues exactly as an uninterrupted one: the same
+    random sequence, the same masses for species that left a graph before the
+    checkpoint, and cumulative :attr:`stats`.
     """
 
     __needs_keys__: set[str] = {"energy"}
@@ -185,14 +206,20 @@ class BaseMonteCarlo(BaseDynamics):
         ] = {}
         self._generator: torch.Generator | None = None
         self._generator_device: torch.device | None = None
+        # Generator state from load_state_dict, applied when the generator is
+        # next created (its device is known only once a batch is seen).
+        self._pending_generator_state: torch.Tensor | None = None
+        # Mass lookup from load_state_dict, adopted when the batch is next seen.
+        self._pending_mass_table: torch.Tensor | None = None
         self._energy: torch.Tensor | None = None
         self._energy_batch: weakref.ref[Batch] | None = None
         self._validated_batch: weakref.ref[Batch] | None = None
         self._active: torch.Tensor | None = None
         self._attempted: torch.Tensor | None = None
         self._accepted: torch.Tensor | None = None
-        # Per-species mass lookup and the species each atom's mass currently
-        # matches, both for the batch object last seen by _ensure_mass_table.
+        # Per-graph, per-species mass lookup [num_graphs, max Z + 1] and the
+        # species each atom's mass currently matches, both for the batch object
+        # last seen by _ensure_mass_table.
         self._mass_table: torch.Tensor | None = None
         self._mass_numbers: torch.Tensor | None = None
         self._mass_batch: weakref.ref[Batch] | None = None
@@ -240,7 +267,99 @@ class BaseMonteCarlo(BaseDynamics):
             self._generator = torch.Generator(device=batch.device)
             self._generator.manual_seed(self._random_seed)
             self._generator_device = batch.device
+            if self._pending_generator_state is not None:
+                try:
+                    self._generator.set_state(self._pending_generator_state)
+                except RuntimeError as error:
+                    raise RuntimeError(
+                        f"{type(self).__name__}: the restored generator state does not "
+                        f"fit a {batch.device.type} generator; restore onto the device "
+                        "type the checkpoint was written on"
+                    ) from error
+                self._pending_generator_state = None
         return self._generator
+
+    def state_dict(self) -> dict[str, Any]:
+        """Return the state needed to resume this run exactly.
+
+        Extends :meth:`BaseDynamics.state_dict` with the Monte Carlo run state,
+        each entry present once it exists (after the first step):
+
+        * ``generator_state``: the proposal/acceptance generator's byte state,
+          so a restored run draws the same random sequence;
+        * ``mass_table``: the per-graph species-to-mass lookup, which keeps a
+          custom mass for a species that has since left its graph;
+        * ``attempted`` / ``accepted``: the cumulative move counters behind
+          :attr:`stats`.
+
+        State restored by :meth:`load_state_dict` but not yet applied (no step
+        since) is saved as restored, so loading and re-saving loses nothing.
+        The acceptance baseline energy is not stored: :meth:`run` re-evaluates
+        it on the restored batch.
+
+        Returns
+        -------
+        dict[str, Any]
+            The base state plus the entries above.
+        """
+        state = super().state_dict()
+        # Until the next step adopts it, restored state is held as pending.
+        if self._generator is not None:
+            state["generator_state"] = self._generator.get_state()
+        elif self._pending_generator_state is not None:
+            state["generator_state"] = self._pending_generator_state.clone()
+        mass_table = (
+            self._mass_table
+            if self._mass_table is not None
+            else self._pending_mass_table
+        )
+        if mass_table is not None:
+            state["mass_table"] = mass_table.detach().clone()
+        if self._attempted is not None and self._accepted is not None:
+            state["attempted"] = self._attempted.detach().clone()
+            state["accepted"] = self._accepted.detach().clone()
+        return state
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Restore state produced by :meth:`state_dict`.
+
+        Everything the sampler accumulated is replaced, so a sampler that
+        already ran does not keep its advanced generator, masses or counters,
+        and the cached acceptance baseline is dropped: the next step
+        re-evaluates it, even on a reused batch object.
+        The generator is rebuilt from the restored seed on its next use and set
+        to ``generator_state``; the mass lookup is adopted when the sampler
+        next sees a batch, which must have the checkpoint's number of graphs.
+
+        Parameters
+        ----------
+        state
+            The mapping previously returned by :meth:`state_dict`.
+        """
+        super().load_state_dict(state)
+        self._energy = None
+        self._energy_batch = None
+        generator_state = state.get("generator_state")
+        self._generator = None
+        self._generator_device = None
+        self._pending_generator_state = (
+            None
+            if generator_state is None
+            else generator_state.detach().to("cpu", torch.uint8).clone()
+        )
+        mass_table = state.get("mass_table")
+        self._mass_table = None
+        self._mass_numbers = None
+        self._mass_batch = None
+        self._pending_mass_table = (
+            None if mass_table is None else mass_table.detach().clone()
+        )
+        attempted, accepted = state.get("attempted"), state.get("accepted")
+        if attempted is None or accepted is None:
+            self._attempted = self._accepted = None
+        else:
+            self._attempted = attempted.detach().clone()
+            self._accepted = accepted.detach().clone()
 
     def _ensure_observables(self, batch: Batch) -> None:
         """Allocate graph-level energy and acceptance storage if absent."""
@@ -325,7 +444,12 @@ class BaseMonteCarlo(BaseDynamics):
         generator: torch.Generator,
         active: torch.Tensor,
     ) -> None:
-        """Apply one trial proposal per active graph in-place."""
+        """Apply one trial proposal per active graph in-place.
+
+        *active* is the sampler's own mask for this step: a sampler may narrow
+        it in place to drop graphs with no legal move, which then count as
+        neither attempted nor accepted.
+        """
 
     @abstractmethod
     def _restore_rejected(self, batch: Batch, rejected: torch.Tensor) -> None:
@@ -341,11 +465,18 @@ class BaseMonteCarlo(BaseDynamics):
         """Validate sampler-specific assumptions for a newly seen batch."""
 
     def _ensure_mass_table(self, batch: Batch) -> None:
-        """Record per-species masses from a newly seen batch, before any move.
+        """Record per-graph, per-species masses from a newly seen batch.
 
-        Each species present takes its mass from the batch itself, so custom
-        per-species masses survive; absent species fall back to the
-        periodic-table mass. Rebuilt when the batch object or its size changes.
+        Each species present in a graph takes its mass from that graph, so
+        custom per-species masses survive and never leak into another graph;
+        species absent from a graph fall back to the periodic-table mass.
+        Rebuilt when the batch object or its size changes; after
+        :meth:`load_state_dict` the restored lookup is adopted instead.
+
+        Raises
+        ------
+        ValueError
+            If a restored lookup does not match the batch's number of graphs.
         """
         masses = getattr(batch, "atomic_masses", None)
         if masses is None:
@@ -359,19 +490,29 @@ class BaseMonteCarlo(BaseDynamics):
             and self._mass_numbers.shape == numbers.shape
         ):
             return
-        table = (
-            _default_mass_table().to(device=masses.device, dtype=masses.dtype).clone()
-        )
-        table[numbers] = masses.detach().reshape(-1)
+        if self._pending_mass_table is not None:
+            restored = self._pending_mass_table
+            if restored.shape[0] != batch.num_graphs:
+                raise ValueError(
+                    f"{type(self).__name__}: the restored mass lookup covers "
+                    f"{restored.shape[0]} graphs but the batch has {batch.num_graphs}"
+                )
+            table = restored.to(device=masses.device, dtype=masses.dtype)
+            self._pending_mass_table = None
+        else:
+            default = _default_mass_table().to(device=masses.device, dtype=masses.dtype)
+            table = default.expand(batch.num_graphs, -1).clone()
+        table[batch.batch_idx.long(), numbers] = masses.detach().reshape(-1)
         self._mass_table = table
         self._mass_numbers = numbers.clone()
         self._mass_batch = weakref.ref(batch)
 
     def _sync_masses(self, batch: Batch) -> None:
-        """Give every atom whose species changed the mass of its new species.
+        """Give every atom whose species changed its new mass; carry velocities along.
 
-        Device-only (no host sync): atoms whose type is unchanged keep their
-        mass bit-for-bit.
+        Velocities, when present, are updated by :meth:`_carry_velocities`.
+        Device-only (no host sync): in a graph where no species changed, every
+        mass and velocity is kept bit-for-bit.
         """
         masses = getattr(batch, "atomic_masses", None)
         if masses is None or self._mass_table is None or self._mass_numbers is None:
@@ -380,8 +521,44 @@ class BaseMonteCarlo(BaseDynamics):
         changed = numbers != self._mass_numbers
         with torch.no_grad():
             flat = masses.reshape(-1)
-            flat.copy_(torch.where(changed, self._mass_table[numbers], flat))
+            new = torch.where(
+                changed, self._mass_table[batch.batch_idx.long(), numbers], flat
+            )
+            velocities = getattr(batch, "velocities", None)
+            if velocities is not None:
+                self._carry_velocities(batch, velocities, flat, new, changed)
+            flat.copy_(new)
         self._mass_numbers.copy_(numbers)
+
+    def _carry_velocities(
+        self,
+        batch: Batch,
+        velocities: torch.Tensor,
+        old_mass: torch.Tensor,
+        new_mass: torch.Tensor,
+        changed: torch.Tensor,
+    ) -> None:
+        """Update velocities in place for atoms whose species (and mass) changed.
+
+        Transmutation: rescale by ``sqrt(m_old / m_new)`` (same kinetic energy),
+        then subtract each graph's momentum change divided by its new total mass
+        from all of its atoms, so the graph's total momentum is unchanged. In a
+        graph with no change both corrections are exactly zero.
+        """
+        del changed  # implied by old_mass != new_mass
+        graph = batch.batch_idx.long()
+        old = old_mass.to(velocities.dtype)[:, None]
+        new = new_mass.to(velocities.dtype)[:, None]
+        rescaled = velocities * torch.sqrt(old / new)
+        momentum_change = torch.zeros(
+            (batch.num_graphs, velocities.shape[1]),
+            dtype=velocities.dtype,
+            device=velocities.device,
+        ).index_add_(0, graph, new * rescaled - old * velocities)
+        total_mass = torch.zeros(
+            batch.num_graphs, dtype=velocities.dtype, device=velocities.device
+        ).index_add_(0, graph, new[:, 0])
+        velocities.copy_(rescaled - (momentum_change / total_mass[:, None])[graph])
 
     def pre_update(self, batch: Batch) -> None:
         """Apply one trial proposal to every active graph."""
@@ -422,6 +599,9 @@ class BaseMonteCarlo(BaseDynamics):
                 self._attempted = self._active.sum().detach()
                 self._accepted = accepted.sum().detach()
             else:
+                if self._attempted.device != batch.device:  # restored counters
+                    self._attempted = self._attempted.to(batch.device)
+                    self._accepted = self._accepted.to(batch.device)
                 self._attempted += self._active.sum().detach()
                 self._accepted += accepted.sum().detach()
         # Rejected trials are already restored, so only accepted moves differ.
@@ -445,9 +625,25 @@ class BaseMonteCarlo(BaseDynamics):
         else:
             self._energy = batch.energy.detach().reshape(batch.num_graphs).clone()
         self._ensure_mass_table(batch)
-        self._active = mask.reshape(batch.num_graphs)
+        # A copy: ``_propose`` may narrow it in place (graphs with no legal move),
+        # which must not leak into the FusedStage's own mask.
+        self._active = mask.reshape(batch.num_graphs).clone()
         with torch.no_grad():
             self._propose(batch, self._ensure_generator(batch), self._active)
+
+    def _stale_on_exit(self, batch: Batch) -> torch.Tensor | None:
+        """Return the graphs whose last trial was rejected.
+
+        The shared compute evaluated the trial; a rejection restores the species
+        and the energy but not the forces or stress, which still describe the
+        undone configuration. An accepted trial is the current state, so its
+        outputs carry over. A :class:`~nvalchemi.dynamics.base.FusedStage`
+        re-primes the rejected graphs as they leave for another sub-stage.
+        """
+        accepted = getattr(batch, "mc_accepted", None)
+        if accepted is None:
+            return None
+        return ~accepted.view(-1).bool()
 
     def _masked_post_update(self, batch: Batch, mask: torch.Tensor) -> None:
         """Accept or restore the :meth:`_masked_pre_update` proposals.
@@ -527,6 +723,31 @@ class _PairSwapMonteCarlo(BaseMonteCarlo):
         self._proposal_first = first
         self._proposal_second = second
         self._proposal_swapped = swap
+
+    def _carry_velocities(
+        self,
+        batch: Batch,
+        velocities: torch.Tensor,
+        old_mass: torch.Tensor,
+        new_mass: torch.Tensor,
+        changed: torch.Tensor,
+    ) -> None:
+        """Exchange the velocities of each accepted pair, with their species.
+
+        As if the two atoms had traded places: each keeps its own velocity, so
+        kinetic energy and momentum are conserved exactly. A swapped pair is
+        exactly a pair whose species changed (rejected trials are already
+        undone).
+        """
+        del old_mass, new_mass
+        if self._proposal_first is None or self._proposal_second is None:
+            return
+        _swap_pairs(
+            velocities,
+            self._proposal_first,
+            self._proposal_second,
+            changed[self._proposal_first],
+        )
 
     def _restore_rejected(self, batch: Batch, rejected: torch.Tensor) -> None:
         """Swap back rejected trial pairs that were actually exchanged."""

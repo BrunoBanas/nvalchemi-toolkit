@@ -61,6 +61,7 @@ from nvalchemi.models.uma import (  # noqa: E402
     _UMA_TASKS,
     UMAWrapper,
     _complete_cell,
+    _distributed_balance_channels_batched,
     _distributed_edgewise_gather,
     _distributed_partition_graph,
     _fold_into_cell,
@@ -1168,6 +1169,44 @@ class TestMoLELayerType:
                 "uma-s-1p2", task_name="omat", inference_settings=_UNMERGED
             )
 
+    @pytest.mark.parametrize(
+        ("settings", "warning"),
+        [
+            ("compile=false,merge_mole=true", "no effect"),
+            (
+                "compile=false,merge_mole=false,activation_checkpointing=true",
+                "activation_checkpointing",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("argument", ["auto", "dgl"])
+    def test_dgl_override_gets_the_same_safety_checks(
+        self, monkeypatch, settings, warning, argument
+    ):
+        calls = self._patch_loader(monkeypatch, layer_cls=MOLE)
+        user = {"backbone": {"moe_layer_type": "dgl"}}
+        with pytest.warns(UserWarning, match=warning):
+            wrapper = UMAWrapper.from_checkpoint(
+                "uma-s-1p2",
+                task_name="omat",
+                inference_settings=_resolve_inference_settings(settings),
+                overrides=user,
+                moe_layer_type=argument,
+            )
+        assert calls["overrides"] == {"backbone": {"moe_layer_type": "pytorch"}}
+        assert user == {"backbone": {"moe_layer_type": "dgl"}}
+        assert wrapper.moe_layer_type == "pytorch"
+
+    def test_dgl_override_requires_fairchem_cpp(self, monkeypatch):
+        self._patch_loader(monkeypatch, cpp=False)
+        with pytest.raises(ImportError, match="fairchem_cpp"):
+            UMAWrapper.from_checkpoint(
+                "uma-s-1p2",
+                task_name="omat",
+                inference_settings=_resolve_inference_settings(_UNMERGED),
+                overrides={"backbone": {"moe_layer_type": "dgl"}},
+            )
+
     def test_conflicting_override_raises(self, monkeypatch):
         self._patch_loader(monkeypatch)
         with pytest.raises(ValueError, match="conflicts"):
@@ -1497,6 +1536,8 @@ class TestMLIPSpec:
         assert ("escn_md", "reduce_node_to_system") in funcs
         # Element-reference undo summed over owned atoms only.
         assert ("ElementReferences", "undo_refs") in methods
+        # UMA 1.2+ per-layer charge/spin channel balance: owned-only sums.
+        assert ("escn_md", "balance_channels_batched") in funcs
         # MoLE composition-consistency guard (version-selected between the
         # fairchem<=2.19 and >=2.21 method names).
         assert ("eSCNMDBackbone", "_get_composition_info") in methods or (
@@ -1519,6 +1560,34 @@ class TestMLIPSpec:
             _distributed_partition_graph
         )
         assert replacements[("Edgewise", "forward")] is _distributed_edgewise_gather
+        funcs = {
+            (helper.module_path.split(".")[-1], helper.attr_name): helper.replacement
+            for helper in helpers
+            if hasattr(helper, "attr_name")
+        }
+        assert funcs[("escn_md", "balance_channels_batched")] is (
+            _distributed_balance_channels_batched
+        )
+
+    def test_balance_channels_matches_fairchem_off_dd(self):
+        """Outside domain decomposition the balance replacement is fairchem's."""
+        from fairchem.core.models.uma.escn_md import balance_channels_batched
+
+        g = torch.Generator().manual_seed(0)
+        emb = torch.randn(7, 9, 6, generator=g, dtype=torch.float64)
+        batch = torch.tensor([0, 0, 0, 1, 1, 1, 1])
+        natoms = torch.tensor([3, 4])
+        target = torch.tensor([1.0, -2.0], dtype=torch.float64)
+        for offset in (0.0, 1.0):
+            ref = balance_channels_batched(emb, target, natoms, batch, 1, 4, offset)
+            got = _distributed_balance_channels_batched(
+                emb, target, natoms, batch, 1, 4, offset
+            )
+            torch.testing.assert_close(got, ref)
+            sums = torch.zeros(2, 3, dtype=got.dtype).index_add_(
+                0, batch, got[:, 0, 1:4]
+            )
+            torch.testing.assert_close(sums, (target - offset)[:, None].expand(-1, 3))
 
 
 # ===========================================================================
@@ -2049,3 +2118,69 @@ class TestTurboCompile:
         out = wrapper_turbo(_bcc_fe_batch("cuda"))
         assert torch.isfinite(out["energy"]).all()
         assert out["forces"].device.type == "cuda"
+
+
+def _au_pt_alloy(n_pt: int, seed: int) -> AtomicData:
+    """fcc Au 2x2x2 (32 atoms) with *n_pt* random sites turned to Pt, rattled."""
+    atoms = bulk("Au", "fcc", a=4.08, cubic=True) * (2, 2, 2)
+    rng = np.random.default_rng(seed)
+    numbers = atoms.get_atomic_numbers()
+    numbers[rng.choice(len(atoms), size=n_pt, replace=False)] = 78
+    atoms.set_atomic_numbers(numbers)
+    atoms.rattle(stdev=0.05, seed=seed)
+    return _atomicdata_from_ase(atoms)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="fairchem_cpp is CUDA-only")
+class TestMoLEDGLExtension:
+    """The real fairchem_cpp ``segment_mm`` layers against fairchem's loop."""
+
+    @pytest.fixture(scope="class")
+    def wrappers(self) -> dict[str, UMAWrapper]:
+        if not uma_module._fairchem_cpp_available():
+            pytest.skip("fairchem_cpp is not installed")
+        try:
+            return {
+                kind: UMAWrapper.from_checkpoint(
+                    _CKPT,
+                    task_name="omat",
+                    device="cuda",
+                    inference_settings=_UNMERGED,
+                    moe_layer_type=kind,
+                )
+                for kind in ("pytorch", "dgl")
+            }
+        except Exception as e:  # noqa: BLE001 - gated or unavailable checkpoint
+            pytest.skip(f"could not load UMA checkpoint {_CKPT}: {e}")
+
+    def test_each_implementation_builds_its_own_layers(self, wrappers) -> None:
+        assert wrappers["dgl"].moe_layer_type == "dgl"
+        assert wrappers["dgl"].mole_layer_counts.get("MOLEDGL", 0) > 0
+        assert wrappers["pytorch"].mole_layer_counts.get("MOLEDGL", 0) == 0
+        assert wrappers["pytorch"].mole_layer_counts.get("MOLE", 0) > 0
+
+    def test_mixed_composition_batch_matches_the_loop(self, wrappers) -> None:
+        # Systems of different composition in one batch: the case the
+        # unmerged layers (and so the extension) exist for.
+        data = [_au_pt_alloy(n_pt, seed) for seed, n_pt in enumerate((4, 16, 28))]
+        out = {}
+        for kind, wrapper in wrappers.items():
+            result = wrapper(Batch.from_data_list(data).to("cuda"))
+            out[kind] = {
+                key: result[key].detach().cpu()
+                for key in ("energy", "forces", "stress")
+            }
+        n_atoms = 32
+        torch.testing.assert_close(
+            out["dgl"]["energy"] / n_atoms,
+            out["pytorch"]["energy"] / n_atoms,
+            atol=1e-4,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(
+            out["dgl"]["forces"], out["pytorch"]["forces"], atol=2e-3, rtol=0.0
+        )
+        torch.testing.assert_close(
+            out["dgl"]["stress"], out["pytorch"]["stress"], atol=1e-4, rtol=0.0
+        )

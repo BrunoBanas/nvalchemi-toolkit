@@ -180,7 +180,10 @@ def initial_state(
     )
     noise = torch.randn((n_atoms, 3), generator=generator).to(device)
     data.velocities = noise * std[:, None]
-    data.velocities -= data.velocities.mean(dim=0, keepdim=True)
+    # Zero the centre-of-mass momentum (mass-weighted, not the mean velocity).
+    data.velocities -= (data.atomic_masses[:, None] * data.velocities).sum(
+        dim=0, keepdim=True
+    ) / data.atomic_masses.sum()
     data.forces = torch.zeros_like(data.positions)
     data.energy = torch.zeros(1, 1, device=device)
     data.stress = torch.zeros(1, 3, 3, device=device)

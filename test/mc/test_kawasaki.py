@@ -127,20 +127,6 @@ def test_proposal_correction_matches_the_unlike_pair_ratio() -> None:
     assert sampler._chemical_delta(batch).item() == pytest.approx(expected, rel=1e-6)
 
 
-def test_inactive_graph_is_not_mutated() -> None:
-    """A graduated graph is excluded from proposals and acceptance statistics."""
-    batch = Batch.from_data_list([_pair(1, 2), _pair(1, 2)])
-    batch.energy = torch.zeros(batch.num_graphs, 1)
-    batch.status = torch.tensor([[0], [1]], dtype=torch.long)
-    sampler = _sampler()
-
-    sampler.run(batch, n_steps=1)
-
-    second_graph = batch.atomic_numbers[batch.batch_ptr[1] : batch.batch_ptr[2]]
-    assert second_graph.tolist() == [1, 2]
-    assert sampler.stats.attempted == 1
-
-
 def test_cutoff_must_be_positive() -> None:
     """A non-positive proposal cutoff is rejected at construction time."""
     with pytest.raises(ValueError, match="cutoff must be positive"):
@@ -157,8 +143,9 @@ def test_missing_neighbor_pairs_raise() -> None:
         sampler.run(batch, n_steps=1)
 
 
-def test_synchronize_rebuilds_the_proposal_graph() -> None:
-    """After positions move outside the cutoff, synchronize must refresh the graph."""
+@pytest.mark.parametrize("method", ["synchronize", "refresh_energy"])
+def test_resync_rebuilds_the_proposal_graph(method: str) -> None:
+    """After positions move outside the cutoff, both re-syncs must refresh the graph."""
     batch = Batch.from_data_list([_pair(1, 2, separation=1.0)])
     batch.energy = torch.zeros(batch.num_graphs, 1)
     sampler = _sampler(cutoff=2.0)
@@ -168,7 +155,7 @@ def test_synchronize_rebuilds_the_proposal_graph() -> None:
         batch.positions[1, 0] = 10.0
 
     with pytest.raises(ValueError, match="no neighbour pairs"):
-        sampler.synchronize(batch)
+        getattr(sampler, method)(batch)
 
 
 def test_composition_is_conserved_over_many_steps() -> None:

@@ -22,7 +22,7 @@ import torch
 from nvalchemi.data import AtomicData, Batch
 from nvalchemi.dynamics.base import FusedStage
 from nvalchemi.dynamics.demo import DemoDynamics
-from nvalchemi.mc import SGC
+from nvalchemi.mc import SGC, NonlocalSwap
 from nvalchemi.models.demo import DemoModel, DemoModelWrapper
 
 
@@ -71,3 +71,72 @@ def test_mc_moves_only_its_graphs_and_energies_stay_current(mu_2, mc_types) -> N
     assert sgc.stats.attempted == 6  # two MC graphs x three steps
     carried = batch.energy.reshape(-1).clone()
     torch.testing.assert_close(carried, fused.compute(batch)["energy"].reshape(-1))
+
+
+@pytest.mark.parametrize(("mu_2", "accepted"), [(-1.0e6, False), (1.0e6, True)])
+def test_graphs_leaving_mc_use_forces_of_their_current_state(mu_2, accepted) -> None:
+    """A rejected trial's forces are not carried into MD; an accepted one's are.
+
+    With ``n_steps=1`` the MC graphs make one trial, then migrate to MD. After a
+    rejection they skip one MD update while the shared compute re-primes them;
+    after an acceptance the trial forces describe the current state and MD
+    integrates with them straight away.
+    """
+    model = DemoModelWrapper(DemoModel())
+    sgc = SGC(
+        model=model,
+        temperature=1000.0,
+        species=[1, 2],
+        chemical_potentials={1: 0.0, 2: mu_2},
+        random_seed=7,
+        n_steps=1,
+    )
+    fused = sgc + DemoDynamics(model=model, n_steps=100, dt=1.0)
+    batch = _batch()
+
+    fused.step(batch)  # one MC trial on graphs 0 and 1, then migration to MD
+
+    assert batch.status.view(-1).tolist() == [1, 1, 1, 1]
+    assert batch.mc_accepted.view(-1)[:2].tolist() == [accepted, accepted]
+    assert batch.reprime_pending.view(-1)[:2].tolist() == [not accepted] * 2
+    carried = batch.forces[:2].clone()
+    current = model(batch.clone())["forces"][:2].detach()
+    # The rejected trial's forces belong to the undone species.
+    # float32 forces from two evaluations agree to ~1e-7; the undone species differ by far more.
+    assert torch.allclose(carried, current, atol=1e-5) is accepted
+
+    positions = batch.positions[:2].clone()
+    fused.step(batch)
+
+    # Re-primed graphs sit out one update; accepted ones are integrated at once.
+    assert torch.equal(batch.positions[:2], positions) is not accepted
+    torch.testing.assert_close(
+        batch.forces[:2], model(batch.clone())["forces"][:2].detach()
+    )
+
+
+def test_mc_without_a_legal_move_leaves_the_stage_mask_alone() -> None:
+    """Narrowing the step's mask to graphs with a legal move is the sampler's own business.
+
+    A single-species graph has no swap; ``NonlocalSwap`` drops it from its
+    step, which must not clear it from the mask the ``FusedStage`` passed in.
+    """
+    batch = Batch.from_data_list(
+        [
+            AtomicData(
+                atomic_numbers=torch.tensor(numbers, dtype=torch.long),
+                positions=torch.arange(6.0).reshape(2, 3),
+            )
+            for numbers in ([1, 1], [1, 2])
+        ]
+    )
+    batch.energy = torch.zeros(batch.num_graphs, 1)
+    sampler = NonlocalSwap(
+        model=DemoModelWrapper(DemoModel()), temperature=1000.0, random_seed=7
+    )
+    mask = torch.ones(batch.num_graphs, dtype=torch.bool)
+
+    sampler._masked_pre_update(batch, mask)
+
+    assert mask.tolist() == [True, True]
+    assert sampler._active.tolist() == [False, True]

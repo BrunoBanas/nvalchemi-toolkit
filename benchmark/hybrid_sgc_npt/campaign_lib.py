@@ -118,8 +118,14 @@ def _species_from_env() -> tuple[int, int]:
     """
     raw = os.environ.get("NVALCHEMI_SPECIES", "Au,Pt")
     syms = [s.strip() for s in raw.split(",")]
-    if len(syms) != 2 or syms[0] == syms[1] or any(s not in chemical_symbols[1:] for s in syms):
-        raise ValueError(f"NVALCHEMI_SPECIES={raw!r}: expected two distinct element symbols, 'A,B'")
+    if (
+        len(syms) != 2
+        or syms[0] == syms[1]
+        or any(s not in chemical_symbols[1:] for s in syms)
+    ):
+        raise ValueError(
+            f"NVALCHEMI_SPECIES={raw!r}: expected two distinct element symbols, 'A,B'"
+        )
     return chemical_symbols.index(syms[0]), chemical_symbols.index(syms[1])
 
 
@@ -140,7 +146,9 @@ SIZE_REPEATS: dict[int, tuple[int, int, int]] = {
     4000: (10, 10, 10),
 }
 MC_STEP_FRACTION = 0.2  # MC trials per block = round(MC_STEP_FRACTION * n_atoms)
-MD_STEPS_PER_BLOCK = 100  # standard MD steps per hybrid MC-MD block (was 50 before 2026-12-01)
+MD_STEPS_PER_BLOCK = (
+    100  # standard MD steps per hybrid MC-MD block (was 50 before 2026-12-01)
+)
 DT_FS = 3.0
 THERMOSTAT_TIME_FS = 100.0
 BAROSTAT_TIME_FS = 1000.0
@@ -281,7 +289,10 @@ def _walker(
         torch.randn((n_atoms, 3), device=device, generator=generator)
         * velocity_std[:, None]
     )
-    data.velocities -= data.velocities.mean(dim=0, keepdim=True)
+    # Zero the centre-of-mass momentum (mass-weighted, not the mean velocity).
+    data.velocities -= (data.atomic_masses[:, None] * data.velocities).sum(
+        dim=0, keepdim=True
+    ) / data.atomic_masses.sum()
     data.forces = torch.zeros_like(data.positions)
     data.energy = torch.zeros(1, 1, device=device)
     data.stress = torch.zeros(1, 3, 3, device=device)
@@ -412,7 +423,10 @@ def pure_element_state(
     data.velocities = (
         torch.randn((n, 3), device=device, generator=generator) * velocity_std[:, None]
     )
-    data.velocities -= data.velocities.mean(dim=0, keepdim=True)
+    # Zero the centre-of-mass momentum (mass-weighted, not the mean velocity).
+    data.velocities -= (data.atomic_masses[:, None] * data.velocities).sum(
+        dim=0, keepdim=True
+    ) / data.atomic_masses.sum()
     data.forces = torch.zeros_like(data.positions)
     data.energy = torch.zeros(1, 1, device=device)
     data.stress = torch.zeros(1, 3, 3, device=device)

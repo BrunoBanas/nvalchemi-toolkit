@@ -41,7 +41,7 @@ class SGC(BaseMonteCarlo):
     -----
     With UMA, build the model with ``InferenceSettings(compile=False,
     merge_mole=False, tf32=True, activation_checkpointing=False)`` and evaluate
-    energies only during MC (``model.model_config.active_outputs = {"energy"}``):
+    energies only during MC (``model.set_config("active_outputs", {"energy"})``):
     2.75x faster per step than the ``"batch"`` preset with less memory, and the
     same sampled chain. ``merge_mole`` assumes a fixed composition, which SGC
     changes every step.

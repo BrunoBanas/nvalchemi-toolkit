@@ -59,10 +59,10 @@ class NCMCSwap(NonlocalSwap):
     The switching trajectory must use the same mass matrix as its reverse, so
     the two swapped atoms carry the mean of their species masses while
     switching (all other atoms their own). The auxiliary momenta are
-    discarded: the batch's own velocities are left
-    as they were, except that atoms whose species changed get fresh
-    Maxwell--Boltzmann velocities for their new mass. A rejected trial gets
-    its species, positions, energy and forces back.
+    discarded: the batch's own velocities are left as they were, except that
+    the two atoms of an accepted swap exchange velocities with their species
+    (as in every swap sampler), which conserves kinetic energy and momentum. A
+    rejected trial gets its species, positions, energy and forces back.
 
     Cost per trial: ``2 * n_switch`` energy-and-force calls (both species
     assignments at every configuration). The model must return forces
@@ -228,24 +228,6 @@ class NCMCSwap(NonlocalSwap):
                     self._attempted += self._active.sum().detach()
                     self._accepted += accepted.sum().detach()
             self._sync_masses(batch)
-            velocities = getattr(batch, "velocities", None)
-            if velocities is not None:
-                changed = torch.zeros(
-                    flat.shape[0], dtype=torch.bool, device=batch.device
-                )
-                changed[self._proposal_first] = accepted
-                changed[self._proposal_second] |= accepted
-                new_mass = (
-                    batch.atomic_masses.detach().reshape(-1, 1).to(velocities.dtype)
-                )
-                fresh = torch.randn(
-                    velocities.shape,
-                    device=batch.device,
-                    dtype=velocities.dtype,
-                    generator=generator,
-                ) * torch.sqrt(kt.to(velocities.dtype) / new_mass)
-                with torch.no_grad():
-                    velocities.copy_(torch.where(changed[:, None], fresh, velocities))
         self._call_hooks(DynamicsStage.AFTER_STEP, batch)
         self.step_count += 1
         return batch, None

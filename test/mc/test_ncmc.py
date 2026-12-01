@@ -74,13 +74,18 @@ def test_rejection_restores_species_positions_and_velocities() -> None:
     assert torch.equal(batch.energy, before[3])
 
 
-def test_accepted_swaps_move_masses_and_refresh_swapped_velocities() -> None:
+def test_accepted_swaps_move_masses_and_carry_velocities() -> None:
+    """The swapped atoms trade velocities with their species; momentum is conserved."""
     model = default_model()
     model.fields[:, 1] = torch.tensor(
         [50.0, -50.0, 500.0]
     )  # B wants site 1, never site 2
     batch = tether_batch(model, [2, 1, 1], 4)
-    batch.velocities = torch.zeros_like(batch.positions)
+    batch.velocities = torch.randn(
+        batch.positions.shape, generator=torch.Generator().manual_seed(0)
+    ).to(batch.positions.dtype)
+    before = batch.velocities.clone().reshape(4, 3, 3)
+    momentum = (batch.atomic_masses.reshape(-1, 1) * batch.velocities).reshape(4, 3, 3)
     sampler = NCMCSwap(model, TEMPERATURE, n_switch=3)
     sampler.compute(batch)
     for _ in range(10):
@@ -91,9 +96,14 @@ def test_accepted_swaps_move_masses_and_refresh_swapped_velocities() -> None:
     assert torch.equal(
         batch.atomic_masses.reshape(-1), expected.to(batch.atomic_masses.dtype)
     )
-    moved = batch.velocities.abs().sum(dim=1).reshape(4, 3) > 0
-    assert bool(moved[:, :2].all())  # the swapped atoms got fresh velocities
-    assert not bool(moved[:, 2].any())
+    after = batch.velocities.reshape(4, 3, 3)
+    assert torch.equal(after[:, 0], before[:, 1])  # B left site 0 with its velocity
+    assert torch.equal(after[:, 1], before[:, 0])
+    assert torch.equal(after[:, 2], before[:, 2])  # untouched atom
+    torch.testing.assert_close(
+        (batch.atomic_masses.reshape(-1, 1) * batch.velocities).reshape(4, 3, 3).sum(1),
+        momentum.sum(1),
+    )
 
 
 def test_energy_only_model_is_refused() -> None:

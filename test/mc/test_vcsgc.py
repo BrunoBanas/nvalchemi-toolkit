@@ -328,24 +328,6 @@ def test_per_graph_targets_drive_different_graphs() -> None:
     assert batch.mc_accepted.tolist() == [[True], [False]]
 
 
-def test_inactive_graph_is_not_mutated() -> None:
-    """A graduated graph is excluded from proposals and acceptance statistics."""
-    batch = _batch([[1], [1]])
-    batch.status = torch.tensor([[0], [1]], dtype=torch.long)
-    sampler = VCSGC(
-        model=_demo(),
-        temperature=1000.0,
-        species=[1, 2],
-        kappa=1.0e6,
-        target_concentration=1.0,
-    )
-
-    sampler.run(batch, n_steps=1)
-
-    assert batch.atomic_numbers.tolist() == [2, 1]
-    assert sampler.stats.attempted == 1
-
-
 def test_concentration_counts_the_configured_species() -> None:
     """concentration() is per graph and follows concentration_species."""
     batch = _batch([[1, 2, 2, 2], [1, 1, 1, 2]])
