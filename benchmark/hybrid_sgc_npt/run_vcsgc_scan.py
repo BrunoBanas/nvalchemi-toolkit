@@ -354,7 +354,7 @@ def main() -> None:
         help="walkers per batch, or auto (4 on >= 75 GB cards, else 3)",
     )
     ap.add_argument("--mc-step-fraction", type=float, default=0.6)
-    ap.add_argument("--md-steps-per-block", type=int, default=50)
+    ap.add_argument("--md-steps-per-block", type=int, default=100)
     ap.add_argument(
         "--reference-energies",
         type=Path,

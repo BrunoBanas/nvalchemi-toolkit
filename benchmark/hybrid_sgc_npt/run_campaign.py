@@ -872,7 +872,7 @@ def main() -> None:
         help="MD steps per hybrid block for the actual campaign runs (both "
         "--mode cooling and --mode delta-mu-scan) -- NOT the calibration "
         "sub-step (see --calibration-md-steps-per-block for that). Defaults "
-        "to MD_STEPS_PER_BLOCK (currently 50). Pass 0 for pure SGC (MC moves "
+        "to MD_STEPS_PER_BLOCK (currently 100). Pass 0 for pure SGC (MC moves "
         "only, no MD dynamics) -- e.g. to compare a pure-SGC job against a "
         "hybrid job at the same --checkpoint-root-adjacent path (use "
         "DIFFERENT --checkpoint-root values for the two, since run_ids and "

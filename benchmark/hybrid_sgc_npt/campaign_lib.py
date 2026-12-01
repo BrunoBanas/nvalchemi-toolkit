@@ -140,7 +140,7 @@ SIZE_REPEATS: dict[int, tuple[int, int, int]] = {
     4000: (10, 10, 10),
 }
 MC_STEP_FRACTION = 0.2  # MC trials per block = round(MC_STEP_FRACTION * n_atoms)
-MD_STEPS_PER_BLOCK = 50
+MD_STEPS_PER_BLOCK = 100  # standard MD steps per hybrid MC-MD block (was 50 before 2026-12-01)
 DT_FS = 3.0
 THERMOSTAT_TIME_FS = 100.0
 BAROSTAT_TIME_FS = 1000.0
