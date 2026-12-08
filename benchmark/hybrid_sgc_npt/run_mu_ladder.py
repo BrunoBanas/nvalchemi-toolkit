@@ -52,9 +52,16 @@ Optional plan keys:
         format): with no vibrations and no
         configurational entropy in a pure crystal these ARE the pure-end free energies, so the
         phi integration can be anchored exactly.
-    "stop_after_jump": {"dx": 0.25, "extra_steps": 2}
+    "stop_after_jump": {"dx": 0.25, "extra_steps": 2, "x_cross": 0.5}
         A chain whose step-to-step x changes by more than ``dx`` (it fell onto the other phase)
-        runs ``extra_steps`` more steps (overlap for the hysteresis bracket), then stops.
+        runs ``extra_steps`` more steps (overlap for the hysteresis bracket), then stops. With
+        ``x_cross``, a step whose x lies on the other side of ``x_cross`` from the chain's first
+        step also counts as the jump: short steps can catch a transformation half-way, so it
+        spreads over several steps none of which changes x by ``dx``.
+    "window_blocks": 25
+        Equilibration-gate window (default ``EQUILIBRATION_WINDOW_BLOCKS``): the gate compares the
+        last two windows, so it is first checked at ``max(min_blocks, 2 * window_blocks)`` blocks.
+        Short-step ladders (e.g. 1 meV steps of 5-20 blocks) need a window of ~5.
 A chain's "start" may be ``"pure:Au"`` / ``"pure:Pt"`` (a fresh pure crystal on the template
 lattice) instead of a checkpoint path.
 """
@@ -136,6 +143,7 @@ def main() -> None:
         int(plan.get("gate_passes", 2)),
         int(plan.get("chunk_blocks", EQUILIBRATION_WINDOW_BLOCKS)),
     )
+    window = int(plan.get("window_blocks", EQUILIBRATION_WINDOW_BLOCKS))
     ref = json.loads(Path(plan["reference_energies"]).read_text())["reference"][
         f"{T:g}"
     ]["delta_mu_ref_eV"]
@@ -256,7 +264,7 @@ def main() -> None:
     print(
         f"[ladder] {plan['label']}: T={T:g} K dmu_ref={ref:.5f} eV md_steps/block={md_steps} "
         f"mc_step_fraction={mc_fraction} blocks/step {min_blocks}-{max_blocks} (gate x2 windows of "
-        f"{EQUILIBRATION_WINDOW_BLOCKS}, {gate_passes} passes), mc_energy_only={MC_ENERGY_ONLY}, "
+        f"{window}, {gate_passes} passes), mc_energy_only={MC_ENERGY_ONLY}, "
         f"settings {args.inference_settings!r}, volume_relax={volume_relax}, stop_after_jump={stop_after_jump}",
         flush=True,
     )
@@ -331,9 +339,9 @@ def main() -> None:
             p.setdefault("a", []).extend(b[i] for b in a_blocks)
             n = len(p["x"])
             gx, ge = {}, {}
-            if n >= max(min_blocks, 2 * EQUILIBRATION_WINDOW_BLOCKS):
-                gx = equilibration_gate(p["x"], EQUILIBRATION_WINDOW_BLOCKS)
-                ge = equilibration_gate(p["e"], EQUILIBRATION_WINDOW_BLOCKS)
+            if n >= max(min_blocks, 2 * window):
+                gx = equilibration_gate(p["x"], window)
+                ge = equilibration_gate(p["e"], window)
                 p["gate"].append(
                     dict(
                         blocks=n,
@@ -354,7 +362,7 @@ def main() -> None:
                     "delta_mu_ref_eV": ref,
                     "delta_mu_excess_eV": mu - ref,
                     "n_blocks": n,
-                    "window_blocks": EQUILIBRATION_WINDOW_BLOCKS,
+                    "window_blocks": window,
                     "composition_gate": gx,
                     "energy_gate": ge,
                     "resolved": bool(equilibrated),
@@ -370,8 +378,8 @@ def main() -> None:
                     "volume_relax": volume_relax,
                     "a_series": p["a"],
                     "a_mean_last_window": (
-                        sum(p["a"][-EQUILIBRATION_WINDOW_BLOCKS:])
-                        / len(p["a"][-EQUILIBRATION_WINDOW_BLOCKS:])
+                        sum(p["a"][-window:])
+                        / len(p["a"][-window:])
                         if p["a"]
                         else None
                     ),
@@ -395,10 +403,15 @@ def main() -> None:
                 )
                 if stop_after_jump and len(p["finished"]) >= 2 and "jump_step" not in p:
                     x0, x1 = p["finished"][-2]["x"], p["finished"][-1]["x"]
-                    if (
-                        x0 is not None
+                    xf, xc = p["finished"][0]["x"], stop_after_jump.get("x_cross")
+                    crossed = (
+                        xc is not None
+                        and xf is not None
                         and x1 is not None
-                        and abs(x1 - x0) > float(stop_after_jump["dx"])
+                        and (xf - float(xc)) * (x1 - float(xc)) < 0
+                    )
+                    if x0 is not None and x1 is not None and (
+                        abs(x1 - x0) > float(stop_after_jump["dx"]) or crossed
                     ):
                         p["jump_step"] = p["step"]
                         notes.append(
