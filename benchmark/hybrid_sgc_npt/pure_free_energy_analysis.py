@@ -64,7 +64,9 @@ import numpy as np
 
 # A, B in the sgc-phase-boundary convention (x = x_B), from NVALCHEMI_SPECIES="A,B" like campaign_lib
 # (default Au,Pt); reads <root>/<A>.json and <root>/<B>.json.
-SPECIES = tuple(s.strip() for s in os.environ.get("NVALCHEMI_SPECIES", "Au,Pt").split(","))
+SPECIES = tuple(
+    s.strip() for s in os.environ.get("NVALCHEMI_SPECIES", "Au,Pt").split(",")
+)
 
 
 # ----------------------------------------------------------------------------- force constants
@@ -302,7 +304,10 @@ def main() -> None:
 
     pure, table = {}, []
     for T in args.temperature:
-        (ga, ga_se), (gb, gb_se) = g_of_T(els[SPECIES[0]], T), g_of_T(els[SPECIES[1]], T)
+        (ga, ga_se), (gb, gb_se) = (
+            g_of_T(els[SPECIES[0]], T),
+            g_of_T(els[SPECIES[1]], T),
+        )
         (ua, ua_se), (ub, ub_se) = u_at(els[SPECIES[0]], T), u_at(els[SPECIES[1]], T)
         d_g, d_u = gb - ga, ub - ua
         row = dict(
@@ -335,7 +340,10 @@ def main() -> None:
         )
         dg = {}
         for T in (t for t in grid if lo <= t <= hi):
-            (ga, ga_se), (gb, gb_se) = g_of_T(els[SPECIES[0]], T), g_of_T(els[SPECIES[1]], T)
+            (ga, ga_se), (gb, gb_se) = (
+                g_of_T(els[SPECIES[0]], T),
+                g_of_T(els[SPECIES[1]], T),
+            )
             dg[f"{T:g}"] = {"dG": gb - ga, "se": math.hypot(ga_se, gb_se)}
         (args.out / "pure_dG.json").write_text(
             json.dumps(
@@ -442,7 +450,8 @@ def main() -> None:
     ax[2].set(
         xlabel="T (K)",
         ylabel="meV/atom",
-        title=r"(c) $\Delta G_{\rm excess}=\Delta g-\Delta\langle U\rangle$ " + f"({SPECIES[1]}$-${SPECIES[0]})",
+        title=r"(c) $\Delta G_{\rm excess}=\Delta g-\Delta\langle U\rangle$ "
+        + f"({SPECIES[1]}$-${SPECIES[0]})",
     )
     for a in ax:
         a.grid(alpha=0.25, lw=0.5)
