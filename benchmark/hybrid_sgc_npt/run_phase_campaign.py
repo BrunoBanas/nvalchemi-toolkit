@@ -496,20 +496,30 @@ def references(spec: dict, model, temps, out: Path, device) -> dict:
             f"[campaign] calibrating pure {SPECIES_SYMBOLS[0]}/{SPECIES_SYMBOLS[1]} NPT references at {missing} K",
             flush=True,
         )
-        cal = compute_reference_energies(
-            model,
-            missing,
-            spec["n_atoms"],
-            n_blocks=150,
-            md_steps_per_block=50,
-            equilibration_window_blocks=EQUILIBRATION_WINDOW_BLOCKS,
-            velocity_seed=SEED,
-            device=device,
+        # one graph per (element, T): chunk the temperatures so a batch never exceeds the campaign's
+        # widest class (all of them at once ran a 40 GB A100 out of memory at 6 x 500 atoms, unmerged)
+        width = max(
+            [int(c.get("max_width", 1)) for c in spec.get("classes", {}).values()] or [2]
         )
-        old = json.loads(cache.read_text()) if cache.is_file() else cal
-        old["reference"].update(cal["reference"])
-        cache.write_text(json.dumps(old, indent=2) + "\n")
-        table.update(cal["reference"])
+        per_chunk = max(1, width // 2)
+        for i in range(0, len(missing), per_chunk):
+            chunk = missing[i : i + per_chunk]
+            cal = compute_reference_energies(
+                model,
+                chunk,
+                spec["n_atoms"],
+                n_blocks=150,
+                md_steps_per_block=50,
+                equilibration_window_blocks=EQUILIBRATION_WINDOW_BLOCKS,
+                velocity_seed=SEED,
+                device=device,
+            )
+            old = json.loads(cache.read_text()) if cache.is_file() else cal
+            old["reference"].update(cal["reference"])
+            cache.write_text(json.dumps(old, indent=2) + "\n")  # resumable chunk by chunk
+            table.update(cal["reference"])
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
     return table
 
 
@@ -796,7 +806,9 @@ def run(spec: dict, out: Path, model, device, settings: str) -> int:
     def fresh_needs_ref(t):
         """Whether trace *t* builds a fresh state that needs a reference lattice constant."""
         return any(
-            isinstance(t.get(k), dict) and "lattice_a" not in t[k]
+            isinstance(t.get(k), dict)
+            and "lattice_a" not in t[k]
+            and "state_ref" not in t[k]  # a saved state brings its own cell
             for k in ("alpha_state", "gamma_state", "solid_state", "liquid_state")
         )
 
