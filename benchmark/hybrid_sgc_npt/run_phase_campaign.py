@@ -96,7 +96,7 @@ Outputs under ``--out`` (all in the formats the existing analysis tools read):
 
     python run_phase_campaign.py --spec campaign.json --out <dir> [--smoke]
 
-Spec strings may use environment variables ($RUN_ROOT/...). Keys starting with "_" are ignored, so
+Spec strings may use environment variables ($OUTPUT_ROOT/...). Keys starting with "_" are ignored, so
 "_comment" fields and parked items (e.g. "_traces") can live in the spec.
 """
 
@@ -499,7 +499,8 @@ def references(spec: dict, model, temps, out: Path, device) -> dict:
         # one graph per (element, T): chunk the temperatures so a batch never exceeds the campaign's
         # widest class (all of them at once ran a 40 GB A100 out of memory at 6 x 500 atoms, unmerged)
         width = max(
-            [int(c.get("max_width", 1)) for c in spec.get("classes", {}).values()] or [2]
+            [int(c.get("max_width", 1)) for c in spec.get("classes", {}).values()]
+            or [2]
         )
         per_chunk = max(1, width // 2)
         for i in range(0, len(missing), per_chunk):
@@ -516,7 +517,9 @@ def references(spec: dict, model, temps, out: Path, device) -> dict:
             )
             old = json.loads(cache.read_text()) if cache.is_file() else cal
             old["reference"].update(cal["reference"])
-            cache.write_text(json.dumps(old, indent=2) + "\n")  # resumable chunk by chunk
+            cache.write_text(
+                json.dumps(old, indent=2) + "\n"
+            )  # resumable chunk by chunk
             table.update(cal["reference"])
             if device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -1263,7 +1266,7 @@ def run(spec: dict, out: Path, model, device, settings: str) -> int:
 
 
 def expand_env(obj):
-    """Expand $VARS in every string of the spec (paths like $RUN_ROOT/...); fail on undefined ones."""
+    """Expand $VARS in every string of the spec (paths like $OUTPUT_ROOT/...); fail on undefined ones."""
     if isinstance(obj, dict):
         return {k: expand_env(v) for k, v in obj.items()}
     if isinstance(obj, list):

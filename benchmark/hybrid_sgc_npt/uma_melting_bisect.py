@@ -46,7 +46,7 @@ coexistence script's files) and ``<out>/n<atoms>/bisect_<El>.json``; ``<out>/siz
 collects all sizes.
 
     python benchmark/hybrid_sgc_npt/uma_melting_bisect.py --element Au --t-lo 700 --t-hi 1100 \\
-        --sizes 5x5 8x8 --out-dir "$RUN_ROOT/uma_melting_size"
+        --sizes 5x5 8x8 --out-dir "$OUTPUT_ROOT/uma_melting_size"
 """
 
 from __future__ import annotations

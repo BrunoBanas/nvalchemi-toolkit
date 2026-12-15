@@ -52,7 +52,7 @@ from nvalchemi.mc import SGC
 from nvalchemi.models.uma import UMAWrapper
 from nvalchemi.scheduling import RunSpec
 
-# Overridable per cluster (Perlmutter's env.sh sets uma-s-1p2p1); every driver importing CHECKPOINT follows it.
+# Overridable per cluster (e.g. from a site environment script); every driver importing CHECKPOINT follows it.
 # Never mix checkpoints within one isotherm / boundary trace.
 CHECKPOINT = os.environ.get("NVALCHEMI_UMA_CHECKPOINT", "uma-s-1p2")
 TASK = "omat"
