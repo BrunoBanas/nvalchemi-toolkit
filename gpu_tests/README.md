@@ -54,3 +54,32 @@ UMA stages need access to the gated checkpoints: set `HF_TOKEN`, or set
 - For any failure, the failing test names and their assertion output from the
   stage log.
 - Whether the sync checks in `test/mc/test_common.py` ran or were skipped.
+
+## Example 17 (NVIDIA/nvalchemi-toolkit#272)
+
+`run_example17_gpu.sh` checks the new generic example 17 on #272's head
+(`5ac2776`). It runs the example twice on one GPU in a worktree pinned to that
+commit:
+
+- once with `NVALCHEMI_UMA_MOE_LAYER_TYPE=dgl`, which uses the `fairchem_cpp`
+  `segment_mm` layers and turns a missing extension into an error;
+- once with `NVALCHEMI_UMA_MOE_LAYER_TYPE=pytorch`, fairchem's loop, as the
+  baseline.
+
+It then writes `summary.txt` with the per-block speed-up. `uv sync` removes
+`fairchem_cpp`, so the script installs it from `FAIRCHEM_CPP` (a built wheel or
+source directory from fairchem's `fairchem_cpp` branch) after every sync.
+
+```bash
+FAIRCHEM_CPP=/path/to/fairchem_cpp.whl sbatch -A <account> gpu_tests/example17.sbatch
+```
+
+| Check | Pass criteria |
+| --- | --- |
+| Both runs complete | `exit=0` for `dgl` and `pytorch`; no traceback in either log. |
+| Extension in use | The `dgl` run prints `UMA mixture-of-experts layers: dgl` with `MOLEDGL` layers (24 `MOLEDGL` and 3 `MOLE` on `uma-s-1p2`). The `pytorch` run prints `pytorch`. |
+| Batch width is measured | Each run prints one `width N: ... walker-blocks/s, ... GiB` line per candidate width (1, 2, 4, 8; `oom` is allowed for the largest), then `Batch width: N`. |
+| Speed-up | `dgl` is faster per block than `pytorch`. The MoLE PR measured 1.28x (one walker) to 1.53x (four walkers) for 500-atom Au-Pt SGC-NPT; the example's 108-atom cells may show less. Report the number either way. |
+| Physics sanity | In each run, the `x_Ni` column does not fall as `mu_B - mu_A` rises (allow noise of a few hundredths). The chemical potentials are illustrative, so walkers at the ends may sit near a pure phase. |
+
+Report back `summary.txt`, `gpus.txt`, and the full log of any run that fails.
