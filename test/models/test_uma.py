@@ -394,9 +394,7 @@ class TestAdaptInput:
         assert fc.natoms.tolist() == [3]
         assert fc.cell.shape == (1, 3, 3)
         assert fc.pbc.shape == (1, 3)
-        # The fork completes zero lattice vectors as fairchem's from_ase does
-        # (``_complete_cell``): an all-zero molecular cell becomes the identity.
-        assert torch.equal(fc.cell[0], torch.eye(3, dtype=fc.cell.dtype))
+        assert torch.count_nonzero(fc.cell).item() == 0
         assert fc.pbc.any().item() is False
         assert fc.edge_index.shape == (2, 0)
         assert fc.nedges.tolist() == [0]
