@@ -57,6 +57,7 @@ from nvalchemi.dynamics.hooks._utils import kinetic_energy_per_graph  # noqa: E4
 from nvalchemi.dynamics.integrators.nve import NVE  # noqa: E402
 from nvalchemi.models import uma as uma_module  # noqa: E402
 from nvalchemi.models.base import NeighborListFormat  # noqa: E402
+from nvalchemi.models.pipeline import PipelineGroup, PipelineModelWrapper  # noqa: E402
 from nvalchemi.models.uma import (  # noqa: E402
     _UMA_TASKS,
     UMAWrapper,
@@ -700,6 +701,103 @@ class TestAdaptInputWrapping:
         fc.pos.sum().backward()
         torch.testing.assert_close(batch.positions.grad, torch.ones(2, 3))
 
+    def test_pipeline_autograd_stress_ignores_lattice_shifts(self, mock_omat):
+        """An autograd pipeline strains positions and cell before ``adapt_input``.
+
+        Folded atoms must move with the strained lattice, or every atom shifted
+        by a lattice vector corrupts the stress. The mock energy depends only on
+        the folded coordinates, so shifted and pre-wrapped inputs must agree.
+        """
+        cell = TestFoldIntoCell._CELL[None]
+        wrapped = torch.tensor([[0.5, 1.0, 1.5], [3.0, 4.0, 5.0], [1.0, 0.5, 0.2]])
+        images = torch.tensor([[0.0, 0.0, 0.0], [2.0, -1.0, 0.0], [-1.0, 3.0, -2.0]])
+        pipe = PipelineModelWrapper(
+            groups=[PipelineGroup(steps=[mock_omat], use_autograd=True)]
+        )
+
+        def evaluate(pos: torch.Tensor) -> dict[str, torch.Tensor]:
+            data = AtomicData(
+                positions=pos,
+                atomic_numbers=torch.full((3,), 26),
+                cell=cell,
+                pbc=torch.tensor([[True, True, True]]),
+            )
+            out = pipe(Batch.from_data_list([data]))
+            return {k: out[k].detach() for k in ("energy", "forces", "stress")}
+
+        ref = evaluate(wrapped)
+        assert ref["stress"].abs().max() > 1e-2
+        shifted = evaluate(wrapped + images @ cell[0])
+        for key in ref:
+            torch.testing.assert_close(shifted[key], ref[key])
+
+
+def _fairchem_graph(wrapper: UMAWrapper, data: AtomicData, version: int) -> dict:
+    """Graph fairchem builds from ``adapt_input``'s output (no checkpoint needed)."""
+    from fairchem.core.graph.compute import generate_graph
+
+    fc = wrapper.adapt_input(Batch.from_data_list([data]))
+    return generate_graph(
+        fc,
+        cutoff=wrapper._cutoff,
+        max_neighbors=1000,
+        enforce_max_neighbors_strictly=False,
+        radius_pbc_version=version,
+        pbc=fc.pbc,
+    )
+
+
+def _assert_same_graph(ours: dict, ref: dict) -> None:
+    """Same edges with the same edge vectors, independent of edge order."""
+
+    def canonical(graph: dict) -> torch.Tensor:
+        vec = graph["edge_distance_vec"].to(torch.float64)
+        edges = torch.cat([graph["edge_index"].T.to(torch.float64), vec], dim=1)
+        order = np.lexsort(edges.round(decimals=4).numpy().T[::-1])
+        return edges[torch.from_numpy(order)]
+
+    torch.testing.assert_close(canonical(ours), canonical(ref), atol=1e-4, rtol=0)
+
+
+@pytest.mark.parametrize("version", [1, 2], ids=["radius_pbc_v1", "radius_pbc_v2"])
+class TestFairchemGraphInputs:
+    """The graph fairchem builds from adapted inputs, without a checkpoint."""
+
+    def test_unwrapped_atoms_get_the_wrapped_graph(
+        self, mock_omat, monkeypatch, version
+    ):
+        ref_data = _rattled_fe_333()
+        far = _shift_atoms(ref_data, {0: (2, 0, 0), 1: (0, -2, 1)})
+        ref = _fairchem_graph(mock_omat, ref_data, version)
+        _assert_same_graph(_fairchem_graph(mock_omat, far, version), ref)
+
+        # Without the fold, the builder's image scan misses pairs of far atoms.
+        monkeypatch.setattr(uma_module, "_fold_into_cell", lambda pos, *_: pos)
+        broken = _fairchem_graph(mock_omat, far, version)
+        assert broken["edge_index"].shape[1] < ref["edge_index"].shape[1]
+
+    @pytest.mark.parametrize(
+        ("pbc", "shifts"),
+        [
+            ((True, True, False), {0: (2, 0, 0), 7: (-1, 3, 0), 20: (0, -2, 0)}),
+            ((False, False, True), {0: (0, 0, 2), 9: (0, 0, -3)}),
+        ],
+        ids=["2d_slab", "1d_wire"],
+    )
+    def test_zero_vacuum_vectors_get_the_vacuum_padded_graph(
+        self, mock_omat, monkeypatch, version, pbc, shifts
+    ):
+        ref_data = _vacuum_padded(pbc, seed=11)
+        ref = _fairchem_graph(mock_omat, ref_data, version)
+        zero = _zero_vacuum_vectors(ref_data)
+        for data in (zero, _shift_atoms(zero, shifts)):
+            _assert_same_graph(_fairchem_graph(mock_omat, data, version), ref)
+
+        # Without completion, the builder divides by the zero cell volume.
+        monkeypatch.setattr(uma_module, "_complete_cell", lambda cell: cell)
+        with pytest.raises(RuntimeError):
+            _fairchem_graph(mock_omat, zero, version)
+
 
 class TestAdaptOutput:
     def test_molecular_energy_forces(self, mock_omol):
@@ -992,231 +1090,6 @@ class TestInferenceSettingsSpec:
     def test_value_that_does_not_fit_the_field_is_rejected(self, spec):
         with pytest.raises(ValueError, match="does not fit"):
             _resolve_inference_settings(spec)
-
-
-class MOLE(nn.Module):
-    """Stand-in named like fairchem's pure-PyTorch MoLE layer (counted by class name)."""
-
-
-class MOLEDGL(nn.Module):
-    """Stand-in named like fairchem's fairchem_cpp segment_mm MoLE layer."""
-
-
-_UNMERGED = "compile=false,merge_mole=false,tf32=true,activation_checkpointing=false"
-
-
-class TestMoLELayerType:
-    """``moe_layer_type`` picks fairchem's MoLE implementation for unmerged UMA."""
-
-    @pytest.fixture(autouse=True)
-    def _clean_env(self, monkeypatch):
-        monkeypatch.delenv("NVALCHEMI_UMA_MOE_LAYER_TYPE", raising=False)
-
-    def _resolve(self, monkeypatch, requested, settings=_UNMERGED, cpp=True, uma=True):
-        monkeypatch.setattr(uma_module, "_fairchem_cpp_available", lambda: cpp)
-        return uma_module._resolve_moe_layer_type(
-            requested, _resolve_inference_settings(settings), is_uma_name=uma
-        )
-
-    def test_availability_tracks_a_real_import(self):
-        # fairchem's mole_utils.fairchem_cpp_found is True even without the
-        # extension; the check must follow whether ``import fairchem_cpp`` works.
-        import importlib.util
-
-        expected = importlib.util.find_spec("fairchem_cpp") is not None
-        assert uma_module._fairchem_cpp_available() is expected
-
-    def test_auto_uses_dgl_when_available(self, monkeypatch):
-        assert self._resolve(monkeypatch, "auto") == "dgl"
-
-    def test_auto_warns_and_falls_back_without_fairchem_cpp(self, monkeypatch):
-        with pytest.warns(UserWarning, match="fairchem_cpp not found"):
-            assert self._resolve(monkeypatch, "auto", cpp=False) == "pytorch"
-
-    @pytest.mark.parametrize(
-        ("settings", "uma"),
-        [
-            ("compile=false,merge_mole=true", True),  # experts merged away
-            (  # MOLEDGL fails past the first checkpointing chunk
-                "compile=false,merge_mole=false,activation_checkpointing=true",
-                True,
-            ),
-            ("compile=true,merge_mole=false", True),  # dgl untested under compile
-            (_UNMERGED, False),  # local checkpoint may have no MoLE backbone
-        ],
-    )
-    def test_auto_stays_on_pytorch_outside_its_scope(self, monkeypatch, settings, uma):
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            assert self._resolve(monkeypatch, "auto", settings, uma=uma) == "pytorch"
-
-    def test_env_dgl_makes_missing_fairchem_cpp_an_error(self, monkeypatch):
-        monkeypatch.setenv("NVALCHEMI_UMA_MOE_LAYER_TYPE", "dgl")
-        with pytest.raises(ImportError, match="fairchem_cpp"):
-            self._resolve(monkeypatch, "auto", cpp=False)
-
-    def test_env_dgl_keeps_auto_scope(self, monkeypatch):
-        # A site-wide NVALCHEMI_UMA_MOE_LAYER_TYPE=dgl must not break merged runs.
-        monkeypatch.setenv("NVALCHEMI_UMA_MOE_LAYER_TYPE", "dgl")
-        assert (
-            self._resolve(monkeypatch, "auto", "merge_mole=true", cpp=False)
-            == "pytorch"
-        )
-
-    def test_env_pytorch_opts_out(self, monkeypatch):
-        monkeypatch.setenv("NVALCHEMI_UMA_MOE_LAYER_TYPE", "pytorch")
-        assert self._resolve(monkeypatch, "auto") == "pytorch"
-
-    def test_explicit_dgl_requires_fairchem_cpp(self, monkeypatch):
-        with pytest.raises(ImportError, match="fairchem_cpp"):
-            self._resolve(monkeypatch, "dgl", cpp=False)
-
-    def test_explicit_dgl_is_ignored_with_a_warning_when_merged(self, monkeypatch):
-        with pytest.warns(UserWarning, match="no effect"):
-            assert self._resolve(monkeypatch, "dgl", "merge_mole=true") == "pytorch"
-
-    def test_explicit_dgl_falls_back_under_checkpointing(self, monkeypatch):
-        settings = (
-            "compile=false,merge_mole=false,tf32=true,activation_checkpointing=true"
-        )
-        with pytest.warns(UserWarning, match="activation_checkpointing"):
-            assert self._resolve(monkeypatch, "dgl", settings) == "pytorch"
-
-    def test_checkpointing_is_fairchems_default_for_unlisted_fields(self, monkeypatch):
-        # InferenceSettings() defaults activation_checkpointing=True.
-        with pytest.warns(UserWarning, match="activation_checkpointing"):
-            assert (
-                self._resolve(monkeypatch, "dgl", "compile=false,merge_mole=false")
-                == "pytorch"
-            )
-
-    def test_env_dgl_keeps_checkpointed_runs_on_pytorch(self, monkeypatch):
-        monkeypatch.setenv("NVALCHEMI_UMA_MOE_LAYER_TYPE", "dgl")
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            assert (
-                self._resolve(
-                    monkeypatch,
-                    "auto",
-                    "merge_mole=false,activation_checkpointing=true",
-                )
-                == "pytorch"
-            )
-
-    def test_explicit_dgl_under_compile_warns(self, monkeypatch):
-        settings = "compile=true,merge_mole=false,activation_checkpointing=false"
-        with pytest.warns(UserWarning, match="untested"):
-            assert self._resolve(monkeypatch, "dgl", settings) == "dgl"
-
-    @pytest.mark.parametrize("bad_env", [None, "segment_mm"])
-    def test_invalid_values_raise(self, monkeypatch, bad_env):
-        if bad_env is None:
-            with pytest.raises(ValueError, match="moe_layer_type"):
-                self._resolve(monkeypatch, "fast")
-        else:
-            monkeypatch.setenv("NVALCHEMI_UMA_MOE_LAYER_TYPE", bad_env)
-            with pytest.raises(ValueError, match="NVALCHEMI_UMA_MOE_LAYER_TYPE"):
-                self._resolve(monkeypatch, "auto")
-
-    # --- from_checkpoint plumbing (fairchem's loader mocked) -----------------
-
-    def _patch_loader(self, monkeypatch, layer_cls=MOLEDGL, cpp=True):
-        from fairchem.core.calculate import pretrained_mlip
-
-        calls = {}
-
-        def fake_get_predict_unit(name, inference_settings, overrides, device):
-            calls["overrides"] = overrides
-            pu = _MockPredictUnit()
-            pu.model.module.backbone.add_module("mole0", layer_cls())
-            return pu
-
-        monkeypatch.setattr(pretrained_mlip, "get_predict_unit", fake_get_predict_unit)
-        monkeypatch.setattr(
-            pretrained_mlip, "available_models", ("uma-s-1p2",), raising=False
-        )
-        monkeypatch.setattr(uma_module, "_fairchem_cpp_available", lambda: cpp)
-        return calls
-
-    def test_dgl_reaches_the_backbone_overrides(self, monkeypatch):
-        calls = self._patch_loader(monkeypatch)
-        user = {"backbone": {"otf_graph": True}}
-        wrapper = UMAWrapper.from_checkpoint(
-            "uma-s-1p2", task_name="omat", inference_settings=_UNMERGED, overrides=user
-        )
-        assert calls["overrides"] == {
-            "backbone": {"otf_graph": True, "moe_layer_type": "dgl"}
-        }
-        assert user == {"backbone": {"otf_graph": True}}  # caller's dict untouched
-        assert wrapper.moe_layer_type == "dgl"
-        assert wrapper.mole_layer_counts == {"MOLEDGL": 1}
-
-    def test_pytorch_adds_no_override(self, monkeypatch):
-        calls = self._patch_loader(monkeypatch, layer_cls=MOLE)
-        wrapper = UMAWrapper.from_checkpoint(
-            "uma-s-1p2",
-            task_name="omat",
-            inference_settings=_UNMERGED,
-            moe_layer_type="pytorch",
-        )
-        assert calls["overrides"] is None
-        assert wrapper.moe_layer_type == "pytorch"
-
-    def test_dgl_without_moledgl_layers_raises(self, monkeypatch):
-        self._patch_loader(monkeypatch, layer_cls=MOLE)  # override silently ignored
-        with pytest.raises(RuntimeError, match="no MOLEDGL layer"):
-            UMAWrapper.from_checkpoint(
-                "uma-s-1p2", task_name="omat", inference_settings=_UNMERGED
-            )
-
-    @pytest.mark.parametrize(
-        ("settings", "warning"),
-        [
-            ("compile=false,merge_mole=true", "no effect"),
-            (
-                "compile=false,merge_mole=false,activation_checkpointing=true",
-                "activation_checkpointing",
-            ),
-        ],
-    )
-    @pytest.mark.parametrize("argument", ["auto", "dgl"])
-    def test_dgl_override_gets_the_same_safety_checks(
-        self, monkeypatch, settings, warning, argument
-    ):
-        calls = self._patch_loader(monkeypatch, layer_cls=MOLE)
-        user = {"backbone": {"moe_layer_type": "dgl"}}
-        with pytest.warns(UserWarning, match=warning):
-            wrapper = UMAWrapper.from_checkpoint(
-                "uma-s-1p2",
-                task_name="omat",
-                inference_settings=_resolve_inference_settings(settings),
-                overrides=user,
-                moe_layer_type=argument,
-            )
-        assert calls["overrides"] == {"backbone": {"moe_layer_type": "pytorch"}}
-        assert user == {"backbone": {"moe_layer_type": "dgl"}}
-        assert wrapper.moe_layer_type == "pytorch"
-
-    def test_dgl_override_requires_fairchem_cpp(self, monkeypatch):
-        self._patch_loader(monkeypatch, cpp=False)
-        with pytest.raises(ImportError, match="fairchem_cpp"):
-            UMAWrapper.from_checkpoint(
-                "uma-s-1p2",
-                task_name="omat",
-                inference_settings=_resolve_inference_settings(_UNMERGED),
-                overrides={"backbone": {"moe_layer_type": "dgl"}},
-            )
-
-    def test_conflicting_override_raises(self, monkeypatch):
-        self._patch_loader(monkeypatch)
-        with pytest.raises(ValueError, match="conflicts"):
-            UMAWrapper.from_checkpoint(
-                "uma-s-1p2",
-                task_name="omat",
-                inference_settings=_UNMERGED,
-                overrides={"backbone": {"moe_layer_type": "pytorch"}},
-                moe_layer_type="dgl",
-            )
 
 
 class _MockTask:
@@ -1601,7 +1474,10 @@ def _load_predict_unit():
     from huggingface_hub.errors import GatedRepoError
 
     try:
-        return pretrained_mlip.get_predict_unit(_CKPT, device=_DEVICE)
+        # Nitro/TF32 (fairchem 2.24's default) is outside the fp32 reference tolerances.
+        return pretrained_mlip.get_predict_unit(
+            _CKPT, device=_DEVICE, inference_settings="high-precision"
+        )
     except GatedRepoError as e:
         pytest.skip(f"no HF access to UMA checkpoint {_CKPT}: {e}")
     except Exception as e:  # noqa: BLE001 — top-level guard for CI portability
@@ -2015,6 +1891,67 @@ class TestUnwrappedPositions:
         _assert_same_outputs(_evaluate(wrapper_omat, shifted), ref)
 
 
+def _vacuum_padded(pbc: tuple[bool, bool, bool], seed: int) -> AtomicData:
+    """Rattled bcc Fe with vacuum along every non-periodic axis (non-singular cell)."""
+    repeats = tuple(3 if periodic else 2 for periodic in pbc)
+    atoms = bulk("Fe", "bcc", a=2.87, cubic=True) * repeats
+    atoms.rattle(stdev=0.05, seed=seed)
+    for axis, periodic in enumerate(pbc):
+        if not periodic:
+            atoms.center(vacuum=8.0, axis=axis)
+    atoms.pbc = pbc
+    atoms.wrap()
+    return _atomicdata_from_ase(atoms)
+
+
+def _zero_vacuum_vectors(data: AtomicData) -> AtomicData:
+    """Copy of *data* whose non-periodic lattice vectors are zero (singular cell)."""
+    cell = data.cell.clone()
+    cell[0, ~data.pbc.reshape(3)] = 0.0
+    return AtomicData(
+        positions=data.positions.clone(),
+        atomic_numbers=data.atomic_numbers,
+        cell=cell,
+        pbc=data.pbc,
+    )
+
+
+class TestLowDimensionalCells:
+    """1D/2D cells with zero lattice vectors match the vacuum-padded cell.
+
+    Non-periodic directions get no images, so a zero vector and an explicit
+    vacuum vector describe the same system. Without completing the zero
+    vectors, fairchem's graph builder sees a zero cell volume. Stress is
+    normalised by that volume, so only energy and forces are compared.
+    """
+
+    @pytest.mark.parametrize(
+        ("pbc", "shifts"),
+        [
+            ((True, True, False), {0: (2, 0, 0), 7: (-1, 3, 0), 20: (0, -2, 0)}),
+            ((False, False, True), {0: (0, 0, 2), 9: (0, 0, -3)}),
+        ],
+        ids=["2d_slab", "1d_wire"],
+    )
+    def test_zero_vacuum_vectors_match_vacuum_padded_cell(
+        self, wrapper_omat, pbc, shifts
+    ):
+        ref_data = _vacuum_padded(pbc, seed=11)
+        ref = _evaluate(wrapper_omat, ref_data)
+        assert ref["forces"].abs().max() > 1e-2  # rattled: non-trivial forces
+
+        zero = _zero_vacuum_vectors(ref_data)
+        for data in (zero, _shift_atoms(zero, shifts)):
+            ours = _evaluate(wrapper_omat, data)
+            assert torch.isfinite(ours["energy"]).all()
+            torch.testing.assert_close(
+                ours["energy"], ref["energy"], atol=1e-4, rtol=1e-6
+            )
+            torch.testing.assert_close(
+                ours["forces"], ref["forces"], atol=1e-4, rtol=1e-4
+            )
+
+
 # ---------------------------------------------------------------------------
 # NVE energy conservation (slow)
 # ---------------------------------------------------------------------------
@@ -2118,6 +2055,242 @@ class TestTurboCompile:
         out = wrapper_turbo(_bcc_fe_batch("cuda"))
         assert torch.isfinite(out["energy"]).all()
         assert out["forces"].device.type == "cuda"
+
+
+class MOLE(nn.Module):
+    """Stand-in named like fairchem's pure-PyTorch MoLE layer (counted by class name)."""
+
+
+class MOLEDGL(nn.Module):
+    """Stand-in named like fairchem's fairchem_cpp segment_mm MoLE layer."""
+
+
+_UNMERGED = "compile=false,merge_mole=false,tf32=true,activation_checkpointing=false"
+
+
+def _settings(spec: str):
+    """Build ``InferenceSettings`` from a ``"key=value,..."`` spec of booleans."""
+    from fairchem.core.units.mlip_unit.api.inference import InferenceSettings
+
+    fields = dict(item.split("=") for item in spec.split(","))
+    return InferenceSettings(**{key: value == "true" for key, value in fields.items()})
+
+
+class TestMoLELayerType:
+    """``moe_layer_type`` picks fairchem's MoLE implementation for unmerged UMA."""
+
+    @pytest.fixture(autouse=True)
+    def _clean_env(self, monkeypatch):
+        monkeypatch.delenv("NVALCHEMI_UMA_MOE_LAYER_TYPE", raising=False)
+
+    def _resolve(self, monkeypatch, requested, settings=_UNMERGED, cpp=True, uma=True):
+        monkeypatch.setattr(uma_module, "_fairchem_cpp_available", lambda: cpp)
+        return uma_module._resolve_moe_layer_type(
+            requested, _settings(settings), is_uma_name=uma
+        )
+
+    def test_availability_tracks_a_real_import(self):
+        # fairchem's mole_utils.fairchem_cpp_found is True even without the
+        # extension; the check must follow whether ``import fairchem_cpp`` works.
+        import importlib.util
+
+        expected = importlib.util.find_spec("fairchem_cpp") is not None
+        assert uma_module._fairchem_cpp_available() is expected
+
+    def test_auto_uses_dgl_when_available(self, monkeypatch):
+        assert self._resolve(monkeypatch, "auto") == "dgl"
+
+    def test_auto_warns_and_falls_back_without_fairchem_cpp(self, monkeypatch):
+        with pytest.warns(UserWarning, match="fairchem_cpp not found"):
+            assert self._resolve(monkeypatch, "auto", cpp=False) == "pytorch"
+
+    @pytest.mark.parametrize(
+        ("settings", "uma"),
+        [
+            ("compile=false,merge_mole=true", True),  # experts merged away
+            (  # MOLEDGL fails past the first checkpointing chunk
+                "compile=false,merge_mole=false,activation_checkpointing=true",
+                True,
+            ),
+            ("compile=true,merge_mole=false", True),  # dgl untested under compile
+            (_UNMERGED, False),  # local checkpoint may have no MoLE backbone
+        ],
+    )
+    def test_auto_stays_on_pytorch_outside_its_scope(self, monkeypatch, settings, uma):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert self._resolve(monkeypatch, "auto", settings, uma=uma) == "pytorch"
+
+    def test_env_dgl_makes_missing_fairchem_cpp_an_error(self, monkeypatch):
+        monkeypatch.setenv("NVALCHEMI_UMA_MOE_LAYER_TYPE", "dgl")
+        with pytest.raises(ImportError, match="fairchem_cpp"):
+            self._resolve(monkeypatch, "auto", cpp=False)
+
+    def test_env_dgl_keeps_auto_scope(self, monkeypatch):
+        # A site-wide NVALCHEMI_UMA_MOE_LAYER_TYPE=dgl must not break merged runs.
+        monkeypatch.setenv("NVALCHEMI_UMA_MOE_LAYER_TYPE", "dgl")
+        assert (
+            self._resolve(monkeypatch, "auto", "merge_mole=true", cpp=False)
+            == "pytorch"
+        )
+
+    def test_env_pytorch_opts_out(self, monkeypatch):
+        monkeypatch.setenv("NVALCHEMI_UMA_MOE_LAYER_TYPE", "pytorch")
+        assert self._resolve(monkeypatch, "auto") == "pytorch"
+
+    def test_explicit_dgl_requires_fairchem_cpp(self, monkeypatch):
+        with pytest.raises(ImportError, match="fairchem_cpp"):
+            self._resolve(monkeypatch, "dgl", cpp=False)
+
+    def test_explicit_dgl_is_ignored_with_a_warning_when_merged(self, monkeypatch):
+        with pytest.warns(UserWarning, match="no effect"):
+            assert self._resolve(monkeypatch, "dgl", "merge_mole=true") == "pytorch"
+
+    def test_explicit_dgl_falls_back_under_checkpointing(self, monkeypatch):
+        settings = (
+            "compile=false,merge_mole=false,tf32=true,activation_checkpointing=true"
+        )
+        with pytest.warns(UserWarning, match="activation_checkpointing"):
+            assert self._resolve(monkeypatch, "dgl", settings) == "pytorch"
+
+    def test_checkpointing_is_fairchems_default_for_unlisted_fields(self, monkeypatch):
+        # InferenceSettings() defaults activation_checkpointing=True.
+        with pytest.warns(UserWarning, match="activation_checkpointing"):
+            assert (
+                self._resolve(monkeypatch, "dgl", "compile=false,merge_mole=false")
+                == "pytorch"
+            )
+
+    def test_env_dgl_keeps_checkpointed_runs_on_pytorch(self, monkeypatch):
+        monkeypatch.setenv("NVALCHEMI_UMA_MOE_LAYER_TYPE", "dgl")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert (
+                self._resolve(
+                    monkeypatch,
+                    "auto",
+                    "merge_mole=false,activation_checkpointing=true",
+                )
+                == "pytorch"
+            )
+
+    def test_explicit_dgl_under_compile_warns(self, monkeypatch):
+        settings = "compile=true,merge_mole=false,activation_checkpointing=false"
+        with pytest.warns(UserWarning, match="untested"):
+            assert self._resolve(monkeypatch, "dgl", settings) == "dgl"
+
+    @pytest.mark.parametrize("bad_env", [None, "segment_mm"])
+    def test_invalid_values_raise(self, monkeypatch, bad_env):
+        if bad_env is None:
+            with pytest.raises(ValueError, match="moe_layer_type"):
+                self._resolve(monkeypatch, "fast")
+        else:
+            monkeypatch.setenv("NVALCHEMI_UMA_MOE_LAYER_TYPE", bad_env)
+            with pytest.raises(ValueError, match="NVALCHEMI_UMA_MOE_LAYER_TYPE"):
+                self._resolve(monkeypatch, "auto")
+
+    # --- from_checkpoint plumbing (fairchem's loader mocked) -----------------
+
+    def _patch_loader(self, monkeypatch, layer_cls=MOLEDGL, cpp=True):
+        from fairchem.core.calculate import pretrained_mlip
+
+        calls = {}
+
+        def fake_get_predict_unit(name, inference_settings, overrides, device):
+            calls["overrides"] = overrides
+            pu = _MockPredictUnit()
+            pu.model.module.backbone.add_module("mole0", layer_cls())
+            return pu
+
+        monkeypatch.setattr(pretrained_mlip, "get_predict_unit", fake_get_predict_unit)
+        monkeypatch.setattr(
+            pretrained_mlip, "available_models", ("uma-s-1p2",), raising=False
+        )
+        monkeypatch.setattr(uma_module, "_fairchem_cpp_available", lambda: cpp)
+        return calls
+
+    def test_dgl_reaches_the_backbone_overrides(self, monkeypatch):
+        calls = self._patch_loader(monkeypatch)
+        user = {"backbone": {"otf_graph": True}}
+        wrapper = UMAWrapper.from_checkpoint(
+            "uma-s-1p2",
+            task_name="omat",
+            inference_settings=_settings(_UNMERGED),
+            overrides=user,
+        )
+        assert calls["overrides"] == {
+            "backbone": {"otf_graph": True, "moe_layer_type": "dgl"}
+        }
+        assert user == {"backbone": {"otf_graph": True}}  # caller's dict untouched
+        assert wrapper.moe_layer_type == "dgl"
+        assert wrapper.mole_layer_counts == {"MOLEDGL": 1}
+
+    def test_pytorch_adds_no_override(self, monkeypatch):
+        calls = self._patch_loader(monkeypatch, layer_cls=MOLE)
+        wrapper = UMAWrapper.from_checkpoint(
+            "uma-s-1p2",
+            task_name="omat",
+            inference_settings=_settings(_UNMERGED),
+            moe_layer_type="pytorch",
+        )
+        assert calls["overrides"] is None
+        assert wrapper.moe_layer_type == "pytorch"
+
+    def test_dgl_without_moledgl_layers_raises(self, monkeypatch):
+        self._patch_loader(monkeypatch, layer_cls=MOLE)  # override silently ignored
+        with pytest.raises(RuntimeError, match="no MOLEDGL layer"):
+            UMAWrapper.from_checkpoint(
+                "uma-s-1p2", task_name="omat", inference_settings=_settings(_UNMERGED)
+            )
+
+    @pytest.mark.parametrize(
+        ("settings", "warning"),
+        [
+            ("compile=false,merge_mole=true", "no effect"),
+            (
+                "compile=false,merge_mole=false,activation_checkpointing=true",
+                "activation_checkpointing",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("argument", ["auto", "dgl"])
+    def test_dgl_override_gets_the_same_safety_checks(
+        self, monkeypatch, settings, warning, argument
+    ):
+        calls = self._patch_loader(monkeypatch, layer_cls=MOLE)
+        user = {"backbone": {"moe_layer_type": "dgl"}}
+        with pytest.warns(UserWarning, match=warning):
+            wrapper = UMAWrapper.from_checkpoint(
+                "uma-s-1p2",
+                task_name="omat",
+                inference_settings=_settings(settings),
+                overrides=user,
+                moe_layer_type=argument,
+            )
+        assert calls["overrides"] == {"backbone": {"moe_layer_type": "pytorch"}}
+        assert user == {"backbone": {"moe_layer_type": "dgl"}}
+        assert wrapper.moe_layer_type == "pytorch"
+
+    def test_dgl_override_requires_fairchem_cpp(self, monkeypatch):
+        self._patch_loader(monkeypatch, cpp=False)
+        with pytest.raises(ImportError, match="fairchem_cpp"):
+            UMAWrapper.from_checkpoint(
+                "uma-s-1p2",
+                task_name="omat",
+                inference_settings=_settings(_UNMERGED),
+                overrides={"backbone": {"moe_layer_type": "dgl"}},
+            )
+
+    def test_conflicting_override_raises(self, monkeypatch):
+        self._patch_loader(monkeypatch)
+        with pytest.raises(ValueError, match="conflicts"):
+            UMAWrapper.from_checkpoint(
+                "uma-s-1p2",
+                task_name="omat",
+                inference_settings=_settings(_UNMERGED),
+                overrides={"backbone": {"moe_layer_type": "pytorch"}},
+                moe_layer_type="dgl",
+            )
 
 
 def _au_pt_alloy(n_pt: int, seed: int) -> AtomicData:

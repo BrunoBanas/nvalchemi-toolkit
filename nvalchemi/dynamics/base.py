@@ -73,12 +73,14 @@ from torch import distributed as dist
 from nvalchemi._typing import AtomsLike, ModelOutputs
 from nvalchemi.data import Batch
 from nvalchemi.data.level_storage import SegmentedLevelStorage
+from nvalchemi.dynamics.sinks import HostMemory
 from nvalchemi.hooks._context import DynamicsContext
 from nvalchemi.hooks._protocol import Hook
 from nvalchemi.hooks._registry import HookRegistryMixin
 from nvalchemi.models.base import BaseModelMixin
 
 if TYPE_CHECKING:
+    from nvalchemi.data import AtomicData
     from nvalchemi.dynamics.sampler import SizeAwareSampler
     from nvalchemi.dynamics.sinks import DataSink
 
@@ -155,16 +157,16 @@ def requires_grad_ctx(
 
 
 class BufferConfig(BaseModel):
-    """Pre-allocated send/receive buffer capacities for pipeline communication.
+    """Send-buffer capacities for pipeline communication.
 
     A ``BufferConfig`` declares the maximum size of the ``Batch`` that a
     distributed dynamics stage may exchange with a neighbouring rank. The
     three capacities size the flattened graph tensors independently:
     ``num_systems`` bounds how many graphs fit in the buffer, ``num_nodes``
     bounds the combined atom count across those graphs, and ``num_edges``
-    bounds the combined edge count. Because the buffers are fixed-size, they
-    must be large enough to hold the biggest batch that will ever cross the
-    rank boundary; batches that exceed any capacity cannot be communicated.
+    bounds the combined edge count. Each graph, or complete group in grouped
+    batches, must fit in an empty buffer. When the combined graduates exceed
+    a capacity, those that do not fit wait in the active batch for a later step.
 
     You supply a ``BufferConfig`` when a stage participates in inter-rank
     communication, i.e. it is wired into a :class:`DistributedPipeline` with a
@@ -173,7 +175,9 @@ class BufferConfig(BaseModel):
     batch is available to act as a dtype/device template, so only the capacities
     are needed up front. Set a capacity to ``0`` for a dimension the batch does
     not carry (for example ``num_edges=0`` when edges are recomputed downstream
-    rather than communicated).
+    rather than communicated). With ``num_edges=0`` the buffers leave the edges
+    level out entirely, and arriving graphs have no edges until a neighbor-list
+    hook rebuilds them.
 
     Examples
     --------
@@ -190,9 +194,9 @@ class BufferConfig(BaseModel):
 
     Notes
     -----
-    All three fields are constrained to be ``>= 0``. Choose the capacities from
-    the worst-case batch you expect to communicate: undersizing any dimension
-    fails at runtime, while oversizing wastes pre-allocated memory.
+    All three fields are constrained to be ``>= 0``. Size each dimension for
+    at least the largest graph or complete group expected. Larger buffers can
+    transfer more graduates per step but use more pre-allocated memory.
     """
 
     num_systems: Annotated[
@@ -468,8 +472,8 @@ class _CommunicationMixin:
     ``BaseDynamics`` inherits from this class, so all dynamics subclasses
     automatically have communication capabilities for pipeline execution.
 
-    This class manages active batch buffers, overflow sinks, and inter-rank
-    communication for distributed pipeline execution.
+    This class manages active batch buffers, result and overflow sinks, and
+    inter-rank communication for distributed pipeline execution.
 
     Parameters
     ----------
@@ -485,11 +489,18 @@ class _CommunicationMixin:
         ``-1`` (unset), with the same auto-assignment semantics as
         ``prior_rank``.
     sinks : list[DataSink] | None
-        Priority-ordered overflow sinks.
+        Priority-ordered sinks for finished results on stages without a downstream
+        rank. Pipeline setup warns if these are configured on other stages.
+    overflow_sinks : list[DataSink] | None
+        Priority-ordered storage for received samples that do not fit in
+        the active batch yet. ``None`` uses a private unbounded
+        :class:`~nvalchemi.dynamics.sinks.HostMemory`.
     active_batch : Batch | None
         The currently active working batch.
     max_batch_size : int
-        Maximum samples in the active batch.
+        Maximum samples in the active batch: graphs, or complete groups when
+        ``by_group`` is True. Limits how many received samples a pipeline
+        stage admits.
     done : bool
         Whether this stage has no more work.
     device_type : str
@@ -499,7 +510,7 @@ class _CommunicationMixin:
         One of ``"sync"``, ``"async_recv"``, or ``"fully_async"``.
         Default ``"sync"``.
     buffer_config : BufferConfig
-        Pre-allocation capacities for send/recv communication buffers.
+        Pre-allocation capacities for send buffers.
         **Required** when ``prior_rank`` or ``next_rank`` is set to a
         valid rank.  A ``ValueError`` is raised at construction if
         omitted for a stage that has neighbors.
@@ -517,11 +528,15 @@ class _CommunicationMixin:
         Rank of the next pipeline stage, with the same conventions
         as ``prior_rank``.
     sinks : list[DataSink]
-        Overflow sinks in priority order.
+        Result sinks in priority order. Never read back into computation.
+    overflow_sinks : list[DataSink]
+        Pending-sample storage in priority order, drained back into the
+        active batch when it has room.
     active_batch : Batch | None
         Current working batch.
     max_batch_size : int
-        Maximum active batch capacity.
+        Maximum samples in the active batch: graphs, or complete groups when
+        ``by_group`` is True.
     done : bool
         Whether this stage is finished.
     sampler : SizeAwareSampler | None
@@ -543,6 +558,11 @@ class _CommunicationMixin:
     _pending_send_handle : Any
         Stored ``isend`` handle when send is deferred (``"fully_async"``).
         ``None`` when no send is pending.
+    _num_unsent_graduates : int
+        Host count of graduates left in the active batch after a send.
+    _pending_hook_graduates : torch.Tensor | None
+        Device mask of graphs finished by hooks in the last plain pipeline step.
+        Consumed by buffer synchronization before batch membership changes.
     _stream : torch.cuda.Stream | None
         The torch CUDA stream created when entering the context manager
         (see :attr:`torch_stream`).  ``None`` when outside a ``with``
@@ -570,6 +590,7 @@ class _CommunicationMixin:
         prior_rank: int | None = -1,
         next_rank: int | None = -1,
         sinks: Sequence[DataSink] | None = None,
+        overflow_sinks: Sequence[DataSink] | None = None,
         active_batch: Batch | None = None,
         max_batch_size: int = 100,
         done: bool = False,
@@ -590,11 +611,22 @@ class _CommunicationMixin:
         next_rank : int | None, optional
             Rank to send graduated samples to (next stage). Default None.
         sinks : Sequence[DataSink] | None, optional
-            Priority-ordered overflow sinks. Default None (empty list).
+            Priority-ordered sinks for finished results. Default None
+            (empty list). Only used on stages without a downstream rank.
+        overflow_sinks : Sequence[DataSink] | None, optional
+            Priority-ordered storage for received samples that do not fit
+            in the active batch yet. Default None, which uses a private
+            unbounded :class:`~nvalchemi.dynamics.sinks.HostMemory`. Storage belongs
+            to this receiving stage. Pass bounded sinks to limit queued samples
+            or a :class:`~nvalchemi.dynamics.sinks.GPUBuffer` to retain them on GPU.
+            If no sink can hold the entire overflow write, raises ``RuntimeError``;
+            downstream storage limits do not make upstream stages wait.
         active_batch : Batch | None, optional
             The currently active working batch. Default None.
         max_batch_size : int, optional
-            Maximum samples in the active batch. Default 100.
+            Maximum samples in the active batch: graphs, or complete groups
+            when ``by_group`` is True, as in ``SizeAwareSampler``. Limits how
+            many received samples a pipeline stage admits. Default 100.
         done : bool, optional
             Whether this stage has no more work. Default False.
         sampler : SizeAwareSampler | None, optional
@@ -617,7 +649,7 @@ class _CommunicationMixin:
             additionally stores the send handle and drains it at the start
             of the next ``_prestep_sync_buffers`` call.
         buffer_config : BufferConfig | None, optional
-            Pre-allocation capacities for send/recv buffers.  Buffers
+            Pre-allocation capacities for send buffers.  Buffers
             are created lazily via ``Batch.empty()`` on the first step
             using the first concrete batch as a template.  **Required**
             when ``prior_rank`` or ``next_rank`` is a valid rank;
@@ -633,13 +665,23 @@ class _CommunicationMixin:
         self.prior_rank = prior_rank
         self.next_rank = next_rank
         self.sinks: list[DataSink] = list(sinks) if sinks is not None else []
+        # Pending work is drained back into computation, so it must never
+        # share storage with results.
+        self.overflow_sinks: list[DataSink] = (
+            list(overflow_sinks)
+            if overflow_sinks is not None
+            else [HostMemory(capacity=sys.maxsize)]
+        )
         self.active_batch = active_batch
         self.max_batch_size = max_batch_size
         self.done = done
         self.sampler = sampler
         self.refill_frequency = refill_frequency
+        self._pending_graph_indices: torch.Tensor | None = None
         self._admission_initialized: bool = False
         self._forces_primed: bool = False
+        # Host-side mirror of ``reprime_pending.any()`` after refill or admission.
+        self._refill_pending: bool = False
         if not device_type:
             device_type = "cuda" if torch.cuda.is_available() else "cpu"
         self.device_type = device_type
@@ -651,6 +693,8 @@ class _CommunicationMixin:
         self.comm_mode: CommMode = comm_mode
         self._pending_recv_handle: Any = None
         self._pending_send_handle: Any = None
+        self._num_unsent_graduates = 0
+        self._pending_hook_graduates: torch.Tensor | None = None
         self._stream: torch.cuda.Stream | None = None
         self._wp_stream: wp.Stream | None = None
         self._stream_ctx: ExitStack | None = None
@@ -670,7 +714,6 @@ class _CommunicationMixin:
                 "Pre-allocated buffers are mandatory for inter-rank communication."
             )
         self.send_buffer: Batch | None = None
-        self.recv_buffer: Batch | None = None
         self._recv_template: Batch | None = None
         self.debug_mode = debug_mode
 
@@ -682,7 +725,7 @@ class _CommunicationMixin:
         return next_rank or prior_rank
 
     def _ensure_buffers(self, template: Batch) -> None:
-        """Lazily create send/recv buffers from the first concrete batch.
+        """Lazily create the send buffer from the first concrete batch.
 
         Called automatically at the start of the first communication
         step when ``buffer_config`` is set.  Uses *template* (the first
@@ -697,22 +740,61 @@ class _CommunicationMixin:
         if self.buffer_config is None:
             return
         cfg = self.buffer_config
-        if self.send_buffer is None and self.next_rank is not None:
-            self.send_buffer = Batch.empty(
-                num_systems=cfg.num_systems,
-                num_nodes=cfg.num_nodes,
-                num_edges=cfg.num_edges,
-                template=template,
-                device=self.device,
-            )
-        if self.recv_buffer is None and self.prior_rank is not None:
-            self.recv_buffer = Batch.empty(
-                num_systems=cfg.num_systems,
-                num_nodes=cfg.num_nodes,
-                num_edges=cfg.num_edges,
-                template=template,
-                device=self.device,
-            )
+        if self.send_buffer is not None or self.next_rank is None:
+            return
+        template = self._transport_template(template)
+        self.send_buffer = Batch.empty(
+            num_systems=cfg.num_systems,
+            num_nodes=cfg.num_nodes,
+            num_edges=cfg.num_edges,
+            template=template,
+            device=self.device,
+        )
+
+    def _transport_template(self, template: Batch) -> Batch:
+        """Return *template* without its edges level when buffers carry no edges.
+
+        ``BufferConfig(num_edges=0)`` means edges are rebuilt downstream rather
+        than communicated. Both ends of a link must then leave the edges level
+        out entirely: ``Batch.irecv`` expects exactly the levels the sender
+        transmits, and a zero-capacity edges level would reject every graph
+        that has edges.
+
+        Parameters
+        ----------
+        template : Batch
+            Batch whose schema defines a buffer or receive layout.
+
+        Returns
+        -------
+        Batch
+            *template* itself, or a zero-capacity copy of its schema without
+            the edges level.
+        """
+        if (
+            self.buffer_config is None
+            or self.buffer_config.num_edges > 0
+            or "edges" not in template._storage.groups
+        ):
+            return template
+        # Only field names, dtypes, and trailing shapes matter, so build an
+        # empty schema copy instead of cloning the template's data.
+        stripped = Batch.empty(
+            num_systems=0,
+            num_nodes=0,
+            num_edges=0,
+            template=template,
+            device=template.device,
+            attr_map=template._storage.attr_map,
+            level_capacities={
+                name: 0
+                for name, group in template._storage.groups.items()
+                if name not in ("atoms", "edges", "system")
+                and isinstance(group, SegmentedLevelStorage)
+            },
+        )
+        stripped.drop_level("edges")
+        return stripped
 
     @property
     def is_final_stage(self) -> bool:
@@ -938,13 +1020,18 @@ class _CommunicationMixin:
     def active_batch_size(self) -> int:
         """Return the number of samples currently in the active batch.
 
+        Samples are graphs, or complete groups for a grouped batch, the
+        same unit as ``max_batch_size``.
+
         Returns
         -------
         int
-            Number of graphs in the active batch, or 0 if no batch.
+            Number of samples in the active batch, or 0 if no batch.
         """
         if self.active_batch is None:
             return 0
+        if "group_idx" in self.active_batch:
+            return self.active_batch.group_layout.num_groups
         return self.active_batch.num_graphs or 0
 
     def _stream_scope(self, device: torch.device):
@@ -991,7 +1078,9 @@ class _CommunicationMixin:
 
     @property
     def room_in_active_batch(self) -> int:
-        """Return the number of additional samples the active batch can hold.
+        """Return how many more samples the active batch can hold.
+
+        Samples are graphs, or complete groups for a grouped batch.
 
         Returns
         -------
@@ -1018,12 +1107,65 @@ class _CommunicationMixin:
             return sys.maxsize
         return self.send_buffer.system_capacity - self.send_buffer.num_graphs
 
+    def _record_batch_change(
+        self,
+        current: Batch | None,
+        retained_graphs: torch.Tensor,
+    ) -> None:
+        """Record retained graphs followed by arrivals relative to the last dispatch.
+
+        ``retained_graphs`` indexes the immediately previous batch in current
+        order. Group-aware callers must retain whole groups and graph order.
+        Removal-only changes can reuse this tensor, so callers must not mutate it.
+        This bookkeeping does not change integrator state or force priming.
+
+        Examples
+        --------
+        If hooks last saw graphs A, B, and C, removing B and appending D and E
+        records the retained graphs first and marks arrivals with ``-1``::
+
+            previous = [A, B, C]
+            current = [A, C, D, E]
+            retained_graphs = [0, 2]
+            graph_indices = [0, 2, -1, -1]
+
+        A further change to ``[C, D, E, F]`` before admission hooks run composes
+        the mapping to ``[2, -1, -1, -1]``, still relative to the last dispatch.
+        """
+        self._pending_hook_graduates = None
+        pending_graphs = self._pending_graph_indices
+        observed = self._admission_initialized or pending_graphs is not None
+        self._admission_initialized = False
+        if current is None or current.num_graphs == 0:
+            self._pending_graph_indices = None
+            return
+
+        retained_indices = (
+            pending_graphs[retained_graphs]
+            if pending_graphs is not None
+            else retained_graphs
+        )
+        if observed and retained_indices.numel() == current.num_graphs:
+            self._pending_graph_indices = retained_indices
+            return
+
+        graph_indices = torch.full(
+            (current.num_graphs,), -1, dtype=torch.long, device=current.device
+        )
+        if observed:
+            graph_indices[: retained_indices.numel()] = retained_indices
+        self._pending_graph_indices = graph_indices
+
     def _buffer_to_batch(self, incoming_batch: Batch) -> None:
         """Route received data into the active batch or overflow sinks.
 
         If the active batch has room, samples are appended directly.
         Otherwise, excess samples are written to overflow sinks in
-        priority order.
+        priority order. Arrivals use the active batch's device, or the
+        stage's device when creating the first active batch.
+        Grouped samples are admitted as complete groups:
+        the leading groups that fit join the batch, and the remaining groups
+        wait in overflow sinks.
 
         Parameters
         ----------
@@ -1037,45 +1179,140 @@ class _CommunicationMixin:
         if callable(ensure_bookkeeping):
             ensure_bookkeeping(incoming_batch)
 
-        n_existing = self.active_batch_size
+        n_existing = (
+            self.active_batch.num_graphs if self.active_batch is not None else 0
+        )
+        n_incoming = incoming_batch.num_graphs
         room = self.room_in_active_batch
-        if room <= 0:
+        if "group_idx" in incoming_batch:
+            # room counts groups, so admit that many leading groups.
+            layout = incoming_batch.group_layout
+            n_groups = min(room, layout.num_groups)
+            n_admitted = int(layout.group_ptr[n_groups])
+        else:
+            n_admitted = min(room, n_incoming)
+        if n_admitted == 0:
             self._overflow_to_sinks(incoming_batch)
             return
 
-        data_list = incoming_batch.to_data_list()
-        admitted = data_list[:room]
-        overflow = data_list[room:]
-        if self.active_batch is None:
-            combined = admitted
-        else:
-            combined = self.active_batch.to_data_list() + admitted
-        self.active_batch = Batch.from_data_list(combined, device=incoming_batch.device)
-        self._admission_initialized = False
-        self._forces_primed = False
-
-        if overflow:
-            self._overflow_to_sinks(
-                Batch.from_data_list(overflow, device=incoming_batch.device)
-            )
-
-        # Received graphs extend the active-batch layout. Preserve state for
-        # resident graphs and append freshly initialized state for arrivals.
+        # Count resident state rows before the active batch changes below.
         sync_state = getattr(self, "_sync_state_to_batch", None)
-        if callable(sync_state):
-            existing_indices = torch.arange(
-                n_existing, dtype=torch.long, device=self.active_batch.device
+        n_existing_rows = (
+            self._num_update_units(self.active_batch)
+            if callable(sync_state) and n_existing > 0
+            else 0
+        )
+        target_device = (
+            self.device if self.active_batch is None else self.active_batch.device
+        )
+        if n_admitted == n_incoming and incoming_batch.device != target_device:
+            # Use views here because the device transfer below already copies
+            # the tensors, so the active and incoming batches do not share memory.
+            arrivals = incoming_batch._without_padding()
+        else:
+            arrivals = incoming_batch.index_select(list(range(n_admitted)))
+        # Reuse upstream outputs only when this stage has not opted into
+        # reprime and arrivals carry every output it needs. Otherwise this
+        # stage computes them before their first update.
+        reuse_forces = (
+            not getattr(self, "reprime_on_entry", False)
+            and getattr(self, "_supports_per_graph_priming", False)
+            and all(
+                getattr(self, "_OUTPUT_KEY_TO_BATCH_ATTR", {}).get(key, key) in arrivals
+                for key in getattr(self, "__needs_keys__", set()) | {"forces"}
             )
-            sync_state(existing_indices, len(admitted), self.active_batch)
+        )
+        if n_existing == 0:
+            if arrivals.device != self.device:
+                arrivals = arrivals.to(self.device)
+            self.active_batch = arrivals
+            self._forces_primed = reuse_forces
+        else:
+            if callable(ensure_bookkeeping):
+                ensure_bookkeeping(self.active_batch)
+            if arrivals.device != self.active_batch.device:
+                arrivals = arrivals.to(self.active_batch.device)
+            bookkeeping = getattr(self, "_bookkeeping_keys", {})
+            # Append only fills fields residents carry, so create them first.
+            for key, default_fn in bookkeeping.items():
+                if key not in self.active_batch:
+                    self.active_batch[key] = default_fn(
+                        n_existing, self.active_batch.device
+                    )
+            # "fill" keeps resident fields the arrivals lack, such as edges a
+            # BufferConfig(num_edges=0) leaves out, and fills the new rows.
+            self.active_batch.append(
+                arrivals, missing_fields="fill", field_defaults=bookkeeping
+            )
+            if not reuse_forces:
+                self._prime_arrivals(n_existing)
+        existing_indices = torch.arange(
+            n_existing, dtype=torch.long, device=self.active_batch.device
+        )
+        self._record_batch_change(self.active_batch, existing_indices)
+
+        if n_admitted < n_incoming:
+            self._overflow_to_sinks(
+                incoming_batch.index_select(list(range(n_admitted, n_incoming)))
+            )
+
+        # Preserve resident state rows and initialize rows for arrivals:
+        # one per group when by_group=True, otherwise one per graph.
+        if callable(sync_state):
+            sync_state(
+                torch.arange(n_existing_rows, device=self.active_batch.device),
+                self._num_update_units(arrivals),
+                self.active_batch,
+            )
+        if hasattr(self, "_last_converged"):
+            self._last_converged = None
+
+    def _on_receive(self, incoming: Batch) -> None:
+        """Normalize freshly received samples before they join the active batch.
+
+        Called on every non-empty batch received from the prior rank. The
+        sender's ``status`` is its own ``exit_status``, which would read as
+        already graduated here, so it is reset to ``0``. Subclasses with their
+        own entry status or per-sample bookkeeping (e.g. :class:`FusedStage`)
+        override it.
+
+        Parameters
+        ----------
+        incoming : Batch
+            Batch received from the prior stage. May be modified in place.
+        """
+        status = getattr(incoming, "status", None)
+        if status is not None:
+            status.zero_()
+
+    def _prime_arrivals(self, n_existing: int) -> None:
+        """Initialize forces for graphs admitted after the first *n_existing*.
+
+        Arrivals skip one update while the next regular compute gives them
+        forces, and residents keep theirs. Without per-graph priming support
+        or primed residents, the whole batch is primed before the next update.
+
+        Parameters
+        ----------
+        n_existing : int
+            Number of resident graphs ahead of the arrivals.
+        """
+        if (
+            n_existing > 0
+            and getattr(self, "_supports_per_graph_priming", False)
+            and self._forces_primed
+        ):
+            self.active_batch.reprime_pending.view(-1)[n_existing:] = True
+            self._refill_pending = True
+        else:
+            self._forces_primed = False
 
     def _recv_to_batch(self, incoming: Batch) -> None:
-        """Stage incoming data through the recv buffer into the active batch.
+        """Route received data into the active batch or overflow sinks.
 
-        When ``recv_buffer`` is available, copies *incoming* data into the
-        pre-allocated receive buffer via :meth:`Batch.put`, then routes the
-        buffer contents into the active batch via :meth:`_buffer_to_batch`.
-        When ``recv_buffer`` is ``None``, falls back to routing *incoming*
-        directly.
+        *incoming* is routed directly into the active batch.
+        Staging through a local template could add placeholder outputs
+        the prior stage never sent and hide that arrivals need repriming.
 
         Parameters
         ----------
@@ -1083,58 +1320,121 @@ class _CommunicationMixin:
             Batch received from the prior stage (via ``irecv`` / ``wait``).
         """
         if incoming.num_graphs > 0 and self._recv_template is None:
-            self._recv_template = incoming
-        if self.recv_buffer is not None and incoming.num_graphs > 0:
-            mask = torch.ones(incoming.num_graphs, dtype=torch.bool, device=self.device)
-            self.recv_buffer.put(incoming, mask=mask)
-            self._buffer_to_batch(self.recv_buffer)
-            self.recv_buffer.zero()
-        else:
-            self._buffer_to_batch(incoming)
+            # Keep a separate template so bookkeeping fields later added to
+            # incoming do not change the layout expected by future receives.
+            self._recv_template = Batch.empty_like(incoming)
+        if incoming.num_graphs > 0:
+            self._on_receive(incoming)
+        self._buffer_to_batch(incoming)
 
-    def _overflow_to_sinks(
-        self, batch: Batch, mask: torch.Tensor | None = None
+    @staticmethod
+    def _write_first_fit(
+        sinks: Sequence[DataSink],
+        batch: Batch,
+        mask: torch.Tensor | None,
+        kind: str,
     ) -> None:
-        """Write overflow samples to the first sink with available capacity.
+        """Write samples to the first sink with room for all of them.
+
+        The sink performs selection and copying. Built-in sinks omit temporary
+        neighbor data whose shape can change between writes.
 
         Parameters
         ----------
+        sinks : Sequence[DataSink]
+            Candidate sinks in priority order.
         batch : Batch
-            Overflow samples to store.
-        mask : torch.Tensor | None, optional
-            Boolean mask for selective writing. Forwarded to sink.write().
+            Samples to store.
+        mask : torch.Tensor | None
+            Boolean mask selecting the graphs to store.
+        kind : str
+            Description of the samples, used in the error message.
 
         Raises
         ------
         RuntimeError
-            If no sink has capacity for the overflow.
+            If no sink has room for every selected sample.
         """
-        for sink in self.sinks:
-            if not sink.is_full:
+        num_graphs = batch.num_graphs if mask is None else int(mask.sum())
+        if num_graphs == 0:
+            return
+        for sink in sinks:
+            if len(sink) + num_graphs <= sink.capacity:
                 sink.write(batch, mask=mask)
                 return
         raise RuntimeError(
-            f"All sinks are full. Cannot store {batch.num_graphs} overflow samples."
+            f"All sinks are full. Cannot store {num_graphs} {kind} samples."
         )
 
-    def _batch_to_buffer(self, mask: torch.Tensor) -> None:
+    def _overflow_to_sinks(
+        self, batch: Batch, mask: torch.Tensor | None = None
+    ) -> None:
+        """Store received samples that do not fit in the active batch.
+
+        Samples go to the first overflow sink with room for all of them and
+        are drained back into the active batch by
+        :meth:`_drain_sinks_to_batch`.
+
+        Parameters
+        ----------
+        batch : Batch
+            Pending samples to store.
+        mask : torch.Tensor | None, optional
+            Boolean mask selecting the graphs to store.
+
+        Raises
+        ------
+        RuntimeError
+            If no overflow sink has room for every selected sample.
+        """
+        self._write_first_fit(self.overflow_sinks, batch, mask, "overflow")
+
+    def _write_to_sinks(self, batch: Batch, mask: torch.Tensor | None = None) -> None:
+        """Write finished samples to the first result sink with room for them.
+
+        Parameters
+        ----------
+        batch : Batch
+            Finished samples to store.
+        mask : torch.Tensor | None, optional
+            Boolean mask selecting the graphs to store.
+
+        Raises
+        ------
+        RuntimeError
+            If no result sink has room for every selected sample.
+        """
+        self._write_first_fit(self.sinks, batch, mask, "result")
+
+    def _batch_to_buffer(
+        self, mask: torch.Tensor, *, num_requested: int | None = None
+    ) -> None:
         """Move graduated samples from the active batch into the send buffer.
 
         Uses ``send_buffer.put`` to copy samples where *mask* is ``True``
         into the pre-allocated send buffer, then trims the active batch
-        to a new tight :class:`~nvalchemi.data.Batch` without the
-        graduated samples (or *None* if all were graduated).
+        to a new tight :class:`~nvalchemi.data.Batch` without the copied
+        samples (or *None* if none remain). Selected samples that do not
+        fit the buffer stay in the active batch.
 
         Parameters
         ----------
         mask : torch.Tensor
             Boolean mask of shape ``(active_batch.num_graphs,)`` where
-            ``True`` marks a graduated (converged) sample.
+            ``True`` marks a graduated (converged) sample. In grouped
+            batches it must select complete groups.
+        num_requested : int, optional
+            Number of selected graphs, if already known. Avoids reading the
+            mask back to the host to count them.
 
         Raises
         ------
         RuntimeError
             If ``active_batch`` or ``send_buffer`` is ``None``.
+        ValueError
+            If the mask selects part of a group or an empty send buffer
+            cannot fit any selected graph or group. The active batch is left
+            unchanged.
         """
         if self.active_batch is None:
             raise RuntimeError("No active batch to extract from.")
@@ -1142,11 +1442,42 @@ class _CommunicationMixin:
             raise RuntimeError("No send buffer to write to.")
 
         previous_batch = self.active_batch
-        remaining_indices = torch.where(~mask)[0]
-        self.send_buffer.put(previous_batch, mask=mask)
-        self.active_batch = previous_batch.trim(copied_mask=mask)
-        self._admission_initialized = False
-        self._forces_primed = False
+        if num_requested is None:
+            num_requested = int(mask.sum())
+        n_before = self.send_buffer.num_graphs
+        copied_mask = torch.zeros_like(mask)
+        self.send_buffer.put(previous_batch, mask=mask, copied_mask=copied_mask)
+        # put already updates host-side occupancy. Reuse it for validation.
+        num_copied = self.send_buffer.num_graphs - n_before
+        if num_copied == 0 and n_before == 0 and num_requested > 0:
+            cfg = self.buffer_config
+            if "group_idx" in previous_batch:
+                layout = previous_batch.group_layout
+                first_group = int(torch.where(layout.reduce_all(mask))[0][0])
+                start, end = layout.group_ptr[first_group : first_group + 2].tolist()
+                atoms = int(previous_batch.num_nodes_per_graph[start:end].sum())
+                edges = int(previous_batch.num_edges_per_graph[start:end].sum())
+                raise ValueError(
+                    "The first converged group cannot fit an empty send buffer: "
+                    f"{end - start} graphs, {atoms} atoms and {edges} edges. "
+                    "Increase BufferConfig capacities to hold the complete group; "
+                    f"buffer_config={cfg}."
+                )
+            # put copies selected graphs in order, so an empty buffer takes
+            # none only when a graph exceeds its capacity on its own.
+            atoms = previous_batch.num_nodes_per_graph[mask]
+            edges = previous_batch.num_edges_per_graph
+            edges = edges[mask] if edges.numel() else torch.zeros_like(atoms)
+            raise ValueError(
+                "Cannot send a graph larger than the empty send buffer: the "
+                f"selected graphs have up to {int(atoms.max())} atoms and up to "
+                f"{int(edges.max())} edges, but BufferConfig has "
+                f"num_nodes={cfg.num_nodes} and num_edges={cfg.num_edges}. "
+                "Increase these capacities."
+            )
+        remaining_indices = torch.where(~copied_mask)[0]
+        self.active_batch = previous_batch.trim(copied_mask=copied_mask)
+        self._record_batch_change(self.active_batch, remaining_indices)
 
         # Graph-indexed metadata and integrator state refer to the old batch
         # layout. Keep only state for retained graphs and prevent the next hook
@@ -1156,21 +1487,26 @@ class _CommunicationMixin:
             template = (
                 self.active_batch if self.active_batch is not None else previous_batch
             )
-            sync_state(remaining_indices, 0, template)
+            remaining_state_rows = remaining_indices
+            if getattr(self, "by_group", False):
+                kept_groups = previous_batch.group_layout.reduce_all(~copied_mask)
+                remaining_state_rows = torch.where(kept_groups)[0]
+            sync_state(remaining_state_rows, 0, template)
         if hasattr(self, "_last_converged"):
             self._last_converged = None
 
     def _drain_sinks_to_batch(self) -> None:
         """Pull samples from overflow sinks into the active batch.
 
-        Iterates through sinks in priority order.  For each non-empty
-        sink, drains its contents and routes them into the active batch
-        via :meth:`_buffer_to_batch`.  Stops early when the active batch
-        has no more room.
-
-        If the drained batch is larger than the remaining room,
-        ``_buffer_to_batch`` handles the partial-fit logic (accepts what
-        fits, overflows the rest back to sinks).
+        Iterates through ``overflow_sinks`` in priority order.  For each
+        non-empty sink, removes at most the remaining room's worth of its
+        oldest samples and routes them into the active batch via
+        :meth:`_buffer_to_batch`.  With the default :class:`HostMemory`
+        overflow sink, samples that do not fit stay where they are, so
+        drain cost follows the samples admitted rather than the queue length.
+        Other sink implementations may read and rewrite the remaining queue.
+        Stops early when the active batch has no more room.
+        Result ``sinks`` are never read.
 
         Notes
         -----
@@ -1178,24 +1514,23 @@ class _CommunicationMixin:
         data from the prior rank, to backfill any remaining capacity
         with previously overflowed samples.
         """
-        for sink in self.sinks:
+        for sink in self.overflow_sinks:
             if self.room_in_active_batch <= 0:
                 break
             if len(sink) == 0:
                 continue
-            overflow = sink.drain()
+            overflow = sink.drain(max_samples=self.room_in_active_batch)
             self._buffer_to_batch(overflow)
 
     def _prestep_sync_buffers(self) -> None:
         """Synchronize buffers before a dynamics step.
 
-        If this stage has a prior rank, zeros the send buffer and receive
-        buffer, then receives data from the prior stage via ``Batch.irecv``.
+        If this stage has a prior rank, zeros the send buffer if present,
+        then receives data from the prior stage via ``Batch.irecv``.
 
         In ``"sync"`` mode the receive completes inline and incoming
-        data is staged through the receive buffer (if present) into the
-        active batch via :meth:`_recv_to_batch`.  In ``"async_recv"`` and
-        ``"fully_async"`` modes the receive handle is stored in
+        data is routed directly into the active batch via :meth:`_recv_to_batch`.
+        In ``"async_recv"`` and ``"fully_async"`` modes the receive handle is stored in
         ``_pending_recv_handle`` and the caller must invoke
         ``_complete_pending_recv`` before accessing ``active_batch``.
 
@@ -1222,10 +1557,13 @@ class _CommunicationMixin:
         if self.prior_rank is not None:
             if self.send_buffer is not None:
                 self.send_buffer.zero()
-            if self.recv_buffer is not None:
-                self.recv_buffer.zero()
 
-            template = self.recv_buffer or self._recv_template
+            if self._recv_template is not None:
+                # Match the sender's send buffer, which omits edges the same way.
+                self._recv_template = self._transport_template(self._recv_template)
+            # Receive with _recv_template, which matches what the sender transmits.
+            # Local batches can carry bookkeeping fields the sender never sends.
+            template = self._recv_template
             if self.debug_mode:
                 logger.debug(
                     "[rank {}] posting irecv from rank {} (template={})",
@@ -1260,9 +1598,8 @@ class _CommunicationMixin:
         In ``"sync"`` mode this is a no-op because
         ``_prestep_sync_buffers`` already completed the receive inline.
         In ``"async_recv"`` and ``"fully_async"`` modes, this method
-        calls ``wait()`` on the stored receive handle and stages the
-        incoming batch through the receive buffer (if present) into the
-        active batch via :meth:`_recv_to_batch`.
+        calls ``wait()`` on the stored receive handle and routes the
+        incoming batch directly into the active batch via :meth:`_recv_to_batch`.
 
         After processing incoming data, any remaining capacity in the
         active batch is backfilled from overflow sinks via
@@ -1312,7 +1649,9 @@ class _CommunicationMixin:
         Parameters
         ----------
         converged_indices : torch.Tensor
-            Integer indices of converged samples (already truncated to capacity).
+            Integer indices of converged graphs to consider for transfer.
+            Grouped selections contain only complete groups. Graphs that do
+            not fit stay in the active batch for retry.
         """
         mask = torch.zeros(
             self.active_batch.num_graphs,
@@ -1320,12 +1659,13 @@ class _CommunicationMixin:
             device=self.device,
         )
         mask[converged_indices] = True
-        self._batch_to_buffer(mask)
+        n_before = self.send_buffer.num_graphs
+        self._batch_to_buffer(mask, num_requested=converged_indices.numel())
         if self.debug_mode:
             logger.debug(
                 "[rank {}] populated send buffer with {} converged graphs",
                 self.global_rank,
-                converged_indices.numel(),
+                self.send_buffer.num_graphs - n_before,
             )
 
     def _remove_converged_final_stage(self, converged_indices: torch.Tensor) -> None:
@@ -1338,27 +1678,37 @@ class _CommunicationMixin:
         ----------
         converged_indices : torch.Tensor
             Integer indices of converged samples.
+
+        Raises
+        ------
+        ValueError
+            If a grouped batch's converged samples are not complete groups.
+            Nothing is removed or stored.
         """
         previous_batch = self.active_batch
+        # Grouped batches raise here unless complete groups converged.
         graduated = previous_batch.index_select(converged_indices)
-        all_indices = set(range(previous_batch.num_graphs))
-        remaining = sorted(all_indices - set(converged_indices.tolist()))
-        if remaining:
-            self.active_batch = previous_batch.index_select(remaining)
+        kept = torch.ones(
+            previous_batch.num_graphs, dtype=torch.bool, device=previous_batch.device
+        )
+        kept[converged_indices] = False
+        remaining_indices = torch.where(kept)[0]
+        if remaining_indices.numel() > 0:
+            self.active_batch = previous_batch.index_select(remaining_indices)
         else:
             self.active_batch = None
-        self._admission_initialized = False
-        self._forces_primed = False
+        self._record_batch_change(self.active_batch, remaining_indices)
 
         sync_state = getattr(self, "_sync_state_to_batch", None)
         if callable(sync_state):
-            remaining_indices = torch.tensor(
-                remaining, dtype=torch.long, device=previous_batch.device
-            )
             template = (
                 self.active_batch if self.active_batch is not None else previous_batch
             )
-            sync_state(remaining_indices, 0, template)
+            remaining_state_rows = remaining_indices
+            if getattr(self, "by_group", False):
+                kept_groups = previous_batch.group_layout.reduce_all(kept)
+                remaining_state_rows = torch.where(kept_groups)[0]
+            sync_state(remaining_state_rows, 0, template)
         if hasattr(self, "_last_converged"):
             self._last_converged = None
         if self.debug_mode:
@@ -1368,16 +1718,20 @@ class _CommunicationMixin:
                 converged_indices.numel(),
             )
         if self.sinks:
-            self._overflow_to_sinks(graduated)
+            self._write_to_sinks(graduated)
 
     def _poststep_sync_buffers(
         self, converged_indices: torch.Tensor | None = None
     ) -> None:
         """Synchronize buffers after a dynamics step.
 
-        If ``converged_indices`` is provided and a next rank exists with
-        available capacity, the converged samples are copied into
-        ``send_buffer`` via :meth:`_populate_send_buffer`.  The send
+        Combine convergence indices with the device mask of graphs finished
+        by hooks in a plain pipeline step. If an earlier send left graduates
+        waiting, include their status too. Extract indices once for the combined
+        mask. Without hook graduates or waiting sends, skip the status scan.
+
+        If a next rank exists with available capacity, graduated samples are
+        copied into ``send_buffer`` via :meth:`_populate_send_buffer`. The send
         buffer is then unconditionally sent to the next rank — even if
         empty (``num_graphs == 0`` after zeroing) — so the downstream
         ``irecv`` always completes without deadlock.
@@ -1387,17 +1741,19 @@ class _CommunicationMixin:
 
         Back-pressure behavior
         ----------------------
-        Only as many converged samples as fit in the remaining buffer
-        capacity are copied and sent.  Excess converged samples remain
-        in the active batch and become no-ops until the next step when
-        buffer capacity may be available.
+        Copy converged graphs that fit all transported levels. Grouped
+        batches send a prefix of complete converged groups in batch order.
+        Excess graphs or groups remain active for a later step. If the first
+        selected graph or group cannot fit an empty buffer, raise before
+        removing graphs or sending the buffer.
 
         Parameters
         ----------
         converged_indices : torch.Tensor | None, optional
             Integer indices of converged samples in the active batch.
-            Typically obtained from ``BaseDynamics._check_convergence()``.
-            If ``None``, no samples are graduated.
+            Returned by ``BaseDynamics.step()``. Hook graduates are supplied
+            separately through the pending device mask. If ``None``, only hook
+            graduates and graduates waiting after an earlier send are considered.
         """
         if self.next_rank is not None:
             # The send buffer is reused every iteration. A fully asynchronous
@@ -1407,17 +1763,45 @@ class _CommunicationMixin:
                 self._pending_send_handle = None
             self.send_buffer.zero()
 
+        # Consume the mask before sending or removing graphs changes its layout.
+        graduated = self._pending_hook_graduates
+        self._pending_hook_graduates = None
+        batch = self.active_batch
+        if batch is None:
+            graduated = None
+        elif self.next_rank is not None and self._num_unsent_graduates:
+            exit_status = getattr(self, "exit_status", None)
+            status = getattr(batch, "status", None)
+            if status is not None and exit_status is not None:
+                waiting = status.view(-1)[: batch.num_graphs] >= exit_status
+                graduated = waiting if graduated is None else graduated | waiting
+
+        if graduated is not None:
+            if converged_indices is not None:
+                graduated[converged_indices] = True
+            converged_indices = torch.where(graduated)[0]
+
         has_converged = converged_indices is not None and converged_indices.numel() > 0
 
         if has_converged:
             if self.next_rank is not None:
-                send_capacity = self._send_buffer_capacity
-                if send_capacity > 0:
-                    if converged_indices.numel() > send_capacity:
-                        converged_indices = converged_indices[:send_capacity]
+                num_graduated = converged_indices.numel()
+                n_before = self.send_buffer.num_graphs
+                if "group_idx" in batch:
+                    # Batch.put applies every capacity limit at whole-group
+                    # boundaries and reports exactly which graphs were copied.
                     self._populate_send_buffer(converged_indices)
+                else:
+                    send_capacity = self._send_buffer_capacity
+                    if send_capacity > 0:
+                        self._populate_send_buffer(converged_indices[:send_capacity])
+                self._num_unsent_graduates = num_graduated - (
+                    self.send_buffer.num_graphs - n_before
+                )
             if self.is_final_stage:
                 self._remove_converged_final_stage(converged_indices)
+        elif self.next_rank is not None:
+            self._num_unsent_graduates = 0
 
         if self.next_rank is not None:
             handle = self.send_buffer.isend(dst=self.next_rank)
@@ -1582,6 +1966,9 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
     by_group : bool
         Whether dynamics update units are graph groups rather than individual
         graphs. Grouped batches must provide a valid group layout.
+    reprime_on_entry : bool
+        Whether graphs entering from another stage get forces from this
+        dynamics before their first update instead of reusing carried forces.
     samples_equilibrium : ClassVar[bool]
         Whether stepping samples an equilibrium ensemble, so that a frame
         along a trajectory is a draw from a distribution rather than a point
@@ -1654,8 +2041,14 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
     #: correctness promise, not something inferred automatically.
     _post_update_is_noop: bool = False
 
+    # Engines with a separate step implementation can retain whole-batch priming.
+    _supports_per_graph_priming: bool = True
+
     _bookkeeping_keys: dict[str, Callable[[int, torch.device], torch.Tensor]] = {
         "status": lambda n, dev: torch.zeros(n, 1, dtype=torch.long, device=dev),
+        "reprime_pending": lambda n, dev: torch.zeros(
+            n, 1, dtype=torch.bool, device=dev
+        ),
         "system_id": lambda n, dev: torch.full(
             (n, 1), -1, dtype=torch.long, device=dev
         ),
@@ -1697,6 +2090,7 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
         n_steps: int | None = None,
         exit_status: int = 1,
         by_group: bool = False,
+        reprime_on_entry: bool = False,
         **kwargs: Any,
     ) -> None:
         """
@@ -1727,17 +2121,28 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
         by_group : bool, optional
             Whether graph groups are treated as dynamics update units.
             Requires a valid group layout. Default is False.
+        reprime_on_entry : bool, optional
+            If ``True``, graphs entering this dynamics from another stage get
+            forces from its own model and hooks before their first update,
+            instead of reusing the forces they carry. Applies when this
+            dynamics is a ``DistributedPipeline`` stage receiving from the
+            previous rank, or a ``FusedStage`` sub-stage that graphs enter by
+            status change. Has no effect on a standalone run, where initial
+            and refilled graphs are always primed locally. Default ``False``.
         **kwargs : Any
             Additional keyword arguments forwarded to the next class
             in the MRO (for cooperative multiple inheritance).
         """
         self._validate_n_steps(n_steps)
+        if not isinstance(reprime_on_entry, bool):
+            raise TypeError("reprime_on_entry must be a bool.")
         super().__init__(**kwargs)
         self.by_group = by_group
-        if self.by_group and self.sampler is not None:
-            raise NotImplementedError(
-                "Sampling and refill are not implemented for by_group=True."
-            )
+        self.reprime_on_entry = reprime_on_entry
+        if self.sampler is not None and self.by_group != getattr(
+            self.sampler, "by_group", False
+        ):
+            raise ValueError("Sampler and dynamics must use the same by_group setting")
         if not isinstance(model, BaseModelMixin):
             raise TypeError(
                 f"Expected a `BaseModelMixin` instance, got {type(model).__name__}."
@@ -1846,6 +2251,10 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
         """
         if self._admission_initialized:
             return
+        if self._pending_graph_indices is None:
+            self._pending_graph_indices = torch.full(
+                (batch.num_graphs,), -1, dtype=torch.long, device=batch.device
+            )
         self._call_hooks(
             DynamicsStage.ON_ADMISSION,
             batch,
@@ -1853,6 +2262,7 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
             ignore_frequency=True,
         )
         self._admission_initialized = True
+        self._pending_graph_indices = None
 
     def _build_context(
         self,
@@ -1879,6 +2289,11 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
             active_graph_mask=active_graph_mask,
             converged_mask=_mask,
             graduated_mask=graduated_mask,
+            previous_graph_indices=(
+                self._pending_graph_indices
+                if self.current_hook_stage == DynamicsStage.ON_ADMISSION
+                else None
+            ),
             global_rank=self.global_rank,
             workflow=self,
         )
@@ -2067,9 +2482,8 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
         """Return the bookkeeping fields this dynamics and its sub-stages keep on a batch.
 
         Every stage carries its class's registry, grown by
-        :meth:`register_bookkeeping_key`. A :class:`FusedStage` declares a key
-        of its own beside the base registry, and a subclass may register keys
-        on its own class that the base registry never sees, so the union is
+        :meth:`register_bookkeeping_key`. A subclass may register keys on its
+        own class that the base registry never sees, so the union is
         taken over the whole composition. Read it at call time: registration
         happens as stages are built.
 
@@ -2251,7 +2665,8 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
         n : int
             Number of new systems to create state for.
         template_batch : Batch
-            The updated active batch; provides device and dtype.
+            The updated active batch, ending with the *n* arrivals; provides
+            device and dtype.
 
         Returns
         -------
@@ -2585,6 +3000,7 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
         Called after graduated systems have been removed, with optional
         replacement systems appended. Removes state rows for graduated systems
         and appends fresh default state for the new ones.
+        Systems are groups when ``by_group=True`` and graphs otherwise.
 
         If this dynamics has no ``_state`` (e.g. :class:`DemoDynamics`),
         this method is a no-op.
@@ -2593,7 +3009,7 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
         ----------
         remaining_indices : torch.Tensor
             Integer indices of systems that remain in the new batch, in
-            order.  Used to slice ``self._state`` via ``index_select``.
+            order. Used to slice ``self._state`` via ``index_select``.
         n_new : int
             Number of newly admitted replacement systems appended after
             the remaining ones.  State for these is produced by
@@ -2932,7 +3348,9 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
         integrator (pre_update/post_update). Their positions and velocities
         are preserved through the step. This enables back-pressure handling
         in pipeline mode where converged samples may remain in the active
-        batch when the send buffer is full.
+        batch when the send buffer is full. A stage with a downstream rank
+        initializes missing ``status`` from its registered bookkeeping default.
+        Standalone execution does not add this field.
 
         Parameters
         ----------
@@ -2944,7 +3362,15 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
         tuple[Batch, torch.Tensor | None]
             The updated batch after the step, and a 1-D integer tensor
             of converged sample indices (or ``None`` if nothing converged).
+            Plain pipeline stages retain hook graduates as a device mask for
+            buffer synchronization without changing these convergence results.
         """
+        if self.next_rank not in (None, -1) and "status" not in batch:
+            # Pipeline graduates need status so they can wait for a later send.
+            num_systems = max(batch.num_graphs, batch.system_capacity)
+            batch["status"] = self._bookkeeping_keys["status"](
+                num_systems, batch.device
+            )
         self._ensure_state_initialized(batch)
         self._ensure_admission_initialized(batch)
         self._check_hook_compatibility()
@@ -2977,33 +3403,55 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
             self._prime_forces(batch, active_graph_mask)
             self._forces_primed = True
 
+        # Only the step after a refill needs masked updates; other steps skip
+        # the masking cost even when the batch carries all-False flags.
+        pending = (
+            getattr(batch, "reprime_pending", None) if self._refill_pending else None
+        )
+        update_mask = active_graph_mask
+        if pending is not None:
+            # Snapshot before compute clears the flags: refilled graphs must
+            # skip both update phases of this iteration.
+            update_mask = ~pending.view(-1)[: batch.num_graphs]
+            if active_graph_mask is not None:
+                update_mask = update_mask & active_graph_mask
+
         self._call_hooks(DynamicsStage.BEFORE_STEP, batch, active_graph_mask)
 
         with self._stream_scope(batch.device):
             self._call_hooks(
                 DynamicsStage.BEFORE_PRE_UPDATE,
                 batch,
-                active_graph_mask,
+                update_mask,
             )
-            self.pre_update(batch)
+            if pending is None:
+                self.pre_update(batch)
+            else:
+                self._masked_pre_update(batch, update_mask)
             self._call_hooks(
                 DynamicsStage.AFTER_PRE_UPDATE,
                 batch,
-                active_graph_mask,
+                update_mask,
             )
             self._call_hooks(DynamicsStage.BEFORE_COMPUTE, batch, active_graph_mask)
             self.compute(batch, active_graph_mask)
             self._call_hooks(DynamicsStage.AFTER_COMPUTE, batch, active_graph_mask)
+            if pending is not None:
+                pending.zero_()
+            self._refill_pending = False
             self._call_hooks(
                 DynamicsStage.BEFORE_POST_UPDATE,
                 batch,
-                active_graph_mask,
+                update_mask,
             )
-            self.post_update(batch)
+            if pending is None:
+                self.post_update(batch)
+            else:
+                self._masked_post_update(batch, update_mask)
             self._call_hooks(
                 DynamicsStage.AFTER_POST_UPDATE,
                 batch,
-                active_graph_mask,
+                update_mask,
             )
         if active_graph_mask is not None:
             with torch.no_grad():
@@ -3019,6 +3467,15 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
         converged = self._check_convergence(batch)
         self._last_converged = converged
         if converged is not None:
+            status = getattr(batch, "status", None)
+            if status is not None and self.next_rank not in (None, -1):
+                # Default convergence reports indices without migrating status.
+                # Marking them keeps graduates frozen while they wait to send
+                # to the next pipeline stage.
+                flat_status = status.view(-1)
+                flat_status[converged] = flat_status[converged].clamp_min(
+                    self.exit_status
+                )
             self._call_hooks(DynamicsStage.ON_CONVERGE, batch, active_graph_mask)
 
         # Dispatched whenever a hook listens: gating on the mask would host-sync.
@@ -3035,6 +3492,13 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
             )
 
         self.step_count += 1
+
+        self._pending_hook_graduates = None
+        if self.has_neighbor and active_graph_mask is not None and self.hooks:
+            # Keep graduation on the device. Only pipeline communication needs
+            # indices; standalone steps retain their convergence-only result.
+            still_active = self.active_graph_mask(batch, self.exit_status)
+            self._pending_hook_graduates = active_graph_mask & ~still_active
 
         return batch, converged
 
@@ -3069,6 +3533,10 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
                 batch,
                 active_graph_mask,
             )
+        pending = getattr(batch, "reprime_pending", None)
+        if pending is not None:
+            pending.zero_()
+        self._refill_pending = False
 
     def run(self, batch: Batch, n_steps: int | None = None) -> Batch:
         """
@@ -3117,6 +3585,7 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
             # A run is a fresh admission even when the caller deliberately
             # reuses the same Batch object from an earlier run.
             self._admission_initialized = False
+            self._pending_graph_indices = None
             self._forces_primed = False
             for _ in range(resolved):
                 batch, _converged = self.step(batch)
@@ -3140,6 +3609,14 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
         Replacement samples from the sampler are appended via
         :meth:`Batch.append`.  Dynamics-specific bookkeeping fields are
         written into the result batch via the ``_bookkeeping_keys`` registry.
+        After initial force priming, engines supporting per-graph priming let
+        existing graphs continue updating normally. Newly added graphs skip
+        integrator updates for one iteration while the model computes their
+        initial forces.
+
+        With ``by_group=True``, removal and replacement operate on complete
+        groups, the sampler's ``max_batch_size`` counts groups, and optimizer
+        state is indexed by group.
 
         Parameters
         ----------
@@ -3160,6 +3637,9 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
         ------
         RuntimeError
             If ``self.sampler`` is ``None``.
+        ValueError
+            If graduation splits a group, or pending samples cannot fit an
+            empty active batch under the sampler's limits.
         """
         if self.sampler is None:
             raise RuntimeError("refill_check requires a sampler to be configured.")
@@ -3168,27 +3648,19 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
         if status.dim() == 2:
             status = status.squeeze(-1)
         graduated_mask = status >= exit_status
-
         if not graduated_mask.any():
             return batch
 
-        # Batch composition changes here; drop stale converged indices so the
-        # next _build_context mask doesn't over-index the resized batch.
-        self._last_converged = None
-        self._admission_initialized = False
-        self._forces_primed = False
+        remaining_units = None
+        if self.by_group:
+            layout = batch.group_layout
+            graduated_groups = layout.reduce_all(graduated_mask)
+            if not torch.equal(layout.broadcast(graduated_groups), graduated_mask):
+                raise ValueError("Grouped refill must graduate complete groups")
+            remaining_units = torch.where(~graduated_groups)[0]
 
         remaining_indices = torch.where(~graduated_mask)[0]
-
-        if self.sinks and graduated_mask.any():
-            self._overflow_to_sinks(batch, mask=graduated_mask)
-
         n_remaining = remaining_indices.numel()
-
-        if remaining_indices.numel() > 0:
-            result = batch.index_select(remaining_indices)
-        else:
-            result = None
 
         # Budget-based replacement: compute total atom/edge headroom
         # from the remaining systems and the sampler's constraints.
@@ -3213,57 +3685,165 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
             if self.sampler.max_edges is not None
             else None
         )
+        # The sampler's count limit is in groups when by_group=True.
+        n_remaining_samples = remaining_units.numel() if self.by_group else n_remaining
         max_new = (
-            self.sampler.max_batch_size - n_remaining
+            self.sampler.max_batch_size - n_remaining_samples
             if self.sampler.max_batch_size is not None
             else None
         )
+        # Save results before consuming replacements so a failed write can retry.
+        if self.sinks:
+            self._write_to_sinks(batch, mask=graduated_mask)
         replacements = self.sampler.request_replacements_budget(
             atom_budget=atom_budget,
             edge_budget=edge_budget,
             max_count=max_new,
         )
+        return self._apply_replacements(
+            batch, remaining_indices, replacements, remaining_units
+        )
 
-        if result is not None and replacements:
-            repl_batch = Batch.from_data_list(replacements, device=batch.device)
-            result.append(repl_batch)
-        elif result is None and replacements:
-            result = Batch.from_data_list(replacements, device=batch.device)
+    def fill_available(self, batch: Batch) -> Batch | None:
+        """Fill sampler capacity while retaining every current graph.
+
+        Used after a pipeline send so graduates still waiting to be sent stay
+        in the batch. At the atom or sample limit, returns without querying
+        the sampler.
+
+        Parameters
+        ----------
+        batch : Batch
+            Current batch, including any unsent graduates.
+
+        Returns
+        -------
+        Batch | None
+            The current batch if no samples fit, otherwise a batch with
+            replacements appended. ``None`` if both batch and sampler are empty.
+
+        Raises
+        ------
+        RuntimeError
+            If no sampler is configured.
+        """
+        if self.sampler is None:
+            raise RuntimeError("fill_available requires a sampler to be configured.")
+        if (
+            self.sampler.max_atoms is not None
+            and batch.num_nodes >= self.sampler.max_atoms
+        ):
+            return batch
+        count = batch.group_layout.num_groups if self.by_group else batch.num_graphs
+        if (
+            self.sampler.max_batch_size is not None
+            and count >= self.sampler.max_batch_size
+        ):
+            return batch
+        replacements = self.sampler.request_replacements_budget(
+            atom_budget=self.sampler.max_atoms - batch.num_nodes
+            if self.sampler.max_atoms is not None
+            else None,
+            edge_budget=self.sampler.max_edges - batch.num_edges
+            if self.sampler.max_edges is not None
+            else None,
+            max_count=self.sampler.max_batch_size - count
+            if self.sampler.max_batch_size is not None
+            else None,
+        )
+        if not replacements and batch.num_graphs:
+            return batch
+        remaining_indices = torch.arange(batch.num_graphs, device=batch.device)
+        remaining_units = (
+            torch.arange(count, device=batch.device) if self.by_group else None
+        )
+        return self._apply_replacements(
+            batch, remaining_indices, replacements, remaining_units
+        )
+
+    def _apply_replacements(
+        self,
+        batch: Batch,
+        remaining_indices: torch.Tensor,
+        replacements: list[AtomicData | Batch],
+        remaining_units: torch.Tensor | None = None,
+    ) -> Batch | None:
+        """Keep survivors, append replacements, and update dynamics state."""
+        n_remaining = remaining_indices.numel()
+        # Batch composition changes here; drop stale converged indices so the
+        # next _build_context mask doesn't over-index the resized batch.
+        self._last_converged = None
+        # With no survivors there are no forces to preserve, so treat the
+        # refill as a fresh batch and prime it fully before its first update.
+        use_per_graph_priming = (
+            self._supports_per_graph_priming and self._forces_primed and n_remaining > 0
+        )
+        self._forces_primed = False
+
+        result = None
+        if n_remaining > 0:
+            result = (
+                batch.clone()
+                if n_remaining == batch.num_graphs
+                else batch.index_select(remaining_indices)
+            )
+
+        if replacements:
+            assemble_samples = getattr(
+                self.sampler, "assemble_samples", Batch.from_data_list
+            )
+            repl_batch = assemble_samples(replacements, device=batch.device)
+            if result is None:
+                result = repl_batch
+            else:
+                # Append only fills fields survivors carry, so create them first
+                # and match the registered column-shaped defaults.
+                for key, default_fn in self._bookkeeping_keys.items():
+                    value = getattr(result, key, None)
+                    if value is None:
+                        result[key] = default_fn(result.num_graphs, result.device)
+                    elif value.dim() == 1:
+                        result[key] = value.unsqueeze(-1)
+                result.append(
+                    repl_batch,
+                    missing_fields="fill",
+                    field_defaults=self._bookkeeping_keys,
+                )
 
         if result is not None:
-            n_total = result.num_graphs
-            device = result.device
+            # Fresh batches and survivors without replacements bypass append.
             for key, default_fn in self._bookkeeping_keys.items():
-                new_tensor = default_fn(n_total, device)
-                # Preserve values already carried by appended replacements before
-                # restoring the prefix for systems that stayed active.
-                result_vals = getattr(result, key, None)
-                if result_vals is not None:
-                    result_vals = (
-                        result_vals.unsqueeze(-1)
-                        if result_vals.dim() == 1
-                        else result_vals
-                    )
-                    if result_vals.shape == new_tensor.shape:
-                        new_tensor.copy_(result_vals)
-                    else:
-                        raise RuntimeError(
-                            f"Bookkeeping key '{key}' has shape {result_vals.shape} "
-                            f"after refill, expected {new_tensor.shape}."
-                        )
-                remaining_vals = getattr(batch, key, None)
-                if remaining_vals is not None and n_remaining > 0:
-                    src = remaining_vals[remaining_indices]
-                    src = src.unsqueeze(-1) if src.dim() == 1 else src
-                    new_tensor[:n_remaining] = src
-                result[key] = new_tensor
+                value = getattr(result, key, None)
+                if value is None:
+                    result[key] = default_fn(result.num_graphs, result.device)
+                elif value.dim() == 1:
+                    result[key] = value.unsqueeze(-1)
 
-            self._sync_state_to_batch(remaining_indices, len(replacements), result)
+            if use_per_graph_priming:
+                # Newly added graphs skip updates for one iteration while the
+                # regular model evaluation computes their initial forces.
+                # Preserve existing graphs' pending flags.
+                result.reprime_pending.view(-1)[n_remaining:] = True
+                self._forces_primed = True
+                self._refill_pending = True
+            self._sync_state_to_batch(
+                remaining_units if remaining_units is not None else remaining_indices,
+                len(replacements),
+                result,
+            )
+            self._record_batch_change(result, remaining_indices)
             return result
 
         if self.sampler.exhausted:
             self.done = True
+        else:
+            raise ValueError(
+                "No remaining sample fits the empty active batch under the "
+                "sampler's max_batch_size, max_atoms, or max_edges limits."
+            )
+        # Clear per-system state when no graphs remain.
         self._sync_state_to_batch(remaining_indices, 0, batch)
+        self._record_batch_change(None, remaining_indices)
         return None
 
     def masked_update(
@@ -3805,11 +4385,13 @@ class FusedStage(BaseDynamics):
     the ``n_steps`` attribute (inherited from ``BaseDynamics``) and any
     ``n_steps`` argument passed to ``run()`` are both the **maximum** number
     of steps; the loop runs until all samples have migrated to the
-    ``exit_status``, the sampler is exhausted, or ``n_steps`` is reached. Convergence-driven migration is handled
-    by ``ConvergenceHook`` instances auto-registered between adjacent
-    sub-stages: when samples converge in sub-stage *i*, their ``batch.status``
-    is updated to sub-stage *i+1*'s code, causing them to be processed by the
-    next dynamics on the following step. The ``+`` operator composes
+    ``exit_status``, the sampler is exhausted, or ``n_steps`` is reached. A
+    sample leaves sub-stage *i* when it meets that sub-stage's
+    ``convergence_hook`` criterion or has run its ``n_steps``, whichever comes
+    first; its ``batch.status`` is then set to sub-stage *i+1*'s code. For the
+    convergence case, ``FusedStage`` registers a migration hook with the same
+    criterion on the sub-stage. A sub-stage without a ``convergence_hook`` is
+    ended by its ``n_steps`` alone. The ``+`` operator composes
     sub-stages: ``dyn_a + dyn_b`` creates a ``FusedStage``, and
     ``fused + dyn_c`` appends a third sub-stage. The ``|`` operator (inherited
     from ``BaseDynamics`` via ``_CommunicationMixin``) creates a ``DistributedPipeline``
@@ -3846,7 +4428,11 @@ class FusedStage(BaseDynamics):
       and fused-stage hooks fire last with the full mask.
 
     Initial force priming uses the same nested ordering for
-    ``BEFORE_COMPUTE`` and ``AFTER_COMPUTE``.
+    ``BEFORE_COMPUTE`` and ``AFTER_COMPUTE``. Graphs that change into a
+    sub-stage created with ``reprime_on_entry=True`` skip one update while the
+    shared model compute and that sub-stage's compute hooks refresh their
+    forces. The entry sub-stage's flag also applies to graphs received from a
+    previous pipeline rank.
 
     **Step count semantics:** Each sub-stage's ``step_count`` is incremented
     alongside the ``FusedStage``'s own ``step_count`` after every fused step,
@@ -3868,9 +4454,6 @@ class FusedStage(BaseDynamics):
         ``torch.compile(self.step, **compile_kwargs)``.
     compile_kwargs : dict
         Keyword arguments forwarded to ``torch.compile``.
-    reprime_on_entry : set[int] | None
-        Status codes whose newly entering samples skip one update while the
-        shared model compute and target-stage compute hooks refresh forces.
     **kwargs
         Additional keyword arguments forwarded to ``BaseDynamics``.
 
@@ -3886,8 +4469,6 @@ class FusedStage(BaseDynamics):
         Whether the step method is compiled.
     compile_kwargs : dict
         Arguments passed to ``torch.compile``.
-    reprime_on_entry : frozenset[int]
-        Status codes requiring force reprime before their first update.
     __needs_keys__ : set[str]
         Union of all sub-stage ``__needs_keys__`` sets.  Populated
         automatically during ``__init__``.
@@ -3905,13 +4486,6 @@ class FusedStage(BaseDynamics):
     2
     """
 
-    _bookkeeping_keys = {
-        **BaseDynamics._bookkeeping_keys,
-        "reprime_pending": lambda n, dev: torch.zeros(
-            n, 1, dtype=torch.bool, device=dev
-        ),
-    }
-
     def __init__(
         self,
         sub_stages: list[tuple[int, BaseDynamics]],
@@ -3921,7 +4495,6 @@ class FusedStage(BaseDynamics):
         compile_step: bool = False,
         compile_kwargs: dict[str, Any] | None = None,
         init_fn: Callable[[Batch], None] | None = None,
-        reprime_on_entry: set[int] | None = None,
         **kwargs: Any,
     ) -> None:
         """Initialize the fused stage.
@@ -3946,20 +4519,22 @@ class FusedStage(BaseDynamics):
             Use this to populate fields that the sampler does not set, such
             as ``velocities`` or ``forces``.  Only called in Mode 2 (inflight
             batching with ``batch=None``).  Default ``None``.
-        reprime_on_entry : set[int] | None, optional
-            Sub-stage status codes that require force reprime on transition.
-            Newly entering samples skip both integrator updates for one fused
-            iteration. They still participate in the shared model compute and
-            target-stage compute hooks, then begin updating on the following
-            iteration. Initial force priming is unchanged. Default ``None``.
         **kwargs : Any
             Additional keyword arguments forwarded to ``BaseDynamics``.
 
         Raises
         ------
+        TypeError
+            If ``reprime_on_entry`` is passed. Set it on the sub-stage
+            dynamics instead.
         ValueError
             If sub-stages have different ``device_type`` or ``by_group`` values.
         """
+        if "reprime_on_entry" in kwargs:
+            raise TypeError(
+                "FusedStage does not accept reprime_on_entry; set "
+                "reprime_on_entry on the sub-stage dynamics instead."
+            )
         first_dynamics = sub_stages[0][1]
         model = first_dynamics.model
 
@@ -3987,23 +4562,9 @@ class FusedStage(BaseDynamics):
         for _, dynamics in sub_stages:
             dynamics._enclosing_hooks = self.hooks
 
-        known_status_codes = {code for code, _ in sub_stages}
-        requested_reprime = set() if reprime_on_entry is None else reprime_on_entry
-        if not isinstance(requested_reprime, set):
-            raise TypeError("reprime_on_entry must be a set of status codes or None.")
-        if any(
-            not isinstance(code, int) or isinstance(code, bool)
-            for code in requested_reprime
-        ):
-            raise TypeError("reprime_on_entry status codes must be integers.")
-        unknown_status_codes = requested_reprime - known_status_codes
-        if unknown_status_codes:
-            unknown = ", ".join(str(code) for code in sorted(unknown_status_codes))
-            raise ValueError(
-                "reprime_on_entry contains unknown sub-stage status code(s): "
-                f"{unknown}."
-            )
-        self.reprime_on_entry = frozenset(requested_reprime)
+        self._reprime_status_codes = frozenset(
+            code for code, dynamics in sub_stages if dynamics.reprime_on_entry
+        )
         # Sub-stages that can leave a graph's outputs stale (e.g. Monte Carlo
         # after a rejected trial): graphs leaving them are re-primed.
         self._stale_exit_stages = tuple(
@@ -4011,6 +4572,8 @@ class FusedStage(BaseDynamics):
             for code, dynamics in sub_stages
             if type(dynamics)._stale_on_exit is not BaseDynamics._stale_on_exit
         )
+        # Pipeline arrivals enter the entry sub-stage, so they follow its flag.
+        self.reprime_on_entry = entry_status in self._reprime_status_codes
 
         self.__needs_keys__ = set().union(
             *(dyn.__needs_keys__ for _, dyn in sub_stages)
@@ -4037,16 +4600,28 @@ class FusedStage(BaseDynamics):
 
         self.init_fn = init_fn
 
-        for i in range(len(self.sub_stages)):
-            source_code, source_dynamics = self.sub_stages[i]
-            if i + 1 < len(self.sub_stages):
-                target_code, _ = self.sub_stages[i + 1]
-            else:
-                # The last stage graduates directly to exit_status when it
-                # declares a convergence criterion.
-                if source_dynamics.convergence_hook is None:
-                    continue
-                target_code = self.exit_status
+        for i, (source_code, source_dynamics) in enumerate(self.sub_stages):
+            is_last = i + 1 == len(self.sub_stages)
+            if source_dynamics.convergence_hook is None:
+                # Only the n_steps counter, or a migration hook registered by
+                # the caller, moves systems on from this sub-stage.
+                has_own_migrator = any(
+                    isinstance(h, ConvergenceHook)
+                    and h.source_status == source_code
+                    and h.target_status not in (None, source_code)
+                    for h in source_dynamics.hooks
+                )
+                has_budget = source_dynamics.n_steps is not None
+                if not (is_last or has_budget or has_own_migrator):
+                    warnings.warn(
+                        f"Sub-stage {i} ({type(source_dynamics).__name__}) has "
+                        "neither a convergence_hook nor n_steps, so its systems "
+                        "never move to the next sub-stage. Set one of them.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                continue
+            target_code = self.exit_status if is_last else self.sub_stages[i + 1][0]
 
             # Remove duplicate migration hooks with the same (source_status, target_status)
             # to prevent double-fire after __add__ reconstruction.
@@ -4062,16 +4637,11 @@ class FusedStage(BaseDynamics):
                 )
             ]
 
-            criteria = None
-            by_group = source_dynamics.by_group
-            if source_dynamics.convergence_hook is not None:
-                criteria = source_dynamics.convergence_hook.criteria
-                by_group = source_dynamics.convergence_hook.by_group
             hook = ConvergenceHook(
-                criteria=criteria,
+                criteria=source_dynamics.convergence_hook.criteria,
                 source_status=source_code,
                 target_status=target_code,
-                by_group=by_group,
+                by_group=source_dynamics.convergence_hook.by_group,
             )
             source_dynamics.register_hook(hook)
 
@@ -4097,7 +4667,7 @@ class FusedStage(BaseDynamics):
             f"sub_stages=[{stages_repr}], "
             f"entry_status={self.entry_status}, "
             f"exit_status={self.exit_status}, "
-            f"reprime_on_entry={set(self.reprime_on_entry)}, "
+            f"reprime_status_codes={set(self._reprime_status_codes)}, "
             f"compiled={compiled}, "
             f"step_count={self.step_count})"
         )
@@ -4219,6 +4789,7 @@ class FusedStage(BaseDynamics):
         This override delegates to every sub-stage so that active-batch
         membership changes keep each sub-stage's ``_state`` aligned with the
         new batch composition.
+        Systems are groups when ``by_group=True`` and graphs otherwise.
 
         Parameters
         ----------
@@ -4231,18 +4802,43 @@ class FusedStage(BaseDynamics):
         """
         for _, sub_stage in self.sub_stages:
             sub_stage._sync_state_to_batch(remaining_indices, n_new, template_batch)
+            sub_stage._last_converged = None
 
     def _ensure_bookkeeping_fields(self, batch: Batch) -> None:
         """Auto-initialize status and registered bookkeeping fields if absent.
+
+        Bookkeeping stays per graph even when updates are grouped. Fields on
+        preallocated buffers cover every allocated graph slot.
 
         Parameters
         ----------
         batch : Batch
             The batch to check and initialize fields on.
         """
+        num_systems = max(batch.num_graphs, batch.system_capacity)
         for key, default_fn in self._bookkeeping_keys.items():
             if getattr(batch, key, None) is None:
-                batch[key] = default_fn(batch.num_graphs, batch.device)
+                batch[key] = default_fn(num_systems, batch.device)
+
+    def _on_receive(self, incoming: Batch) -> None:
+        """Admit samples from the prior rank at ``entry_status``.
+
+        The sender's ``status`` is its own ``exit_status``, which would
+        read as already graduated here; reset it to ``entry_status`` and
+        clear the per-stage step counters.
+
+        Parameters
+        ----------
+        incoming : Batch
+            Batch received from the prior stage, modified in place.
+        """
+        status = getattr(incoming, "status", None)
+        if status is not None:
+            status.fill_(self.entry_status)
+        for status_code, _ in self.sub_stages:
+            counter = getattr(incoming, f"n_steps_counter_{status_code}", None)
+            if counter is not None:
+                counter.zero_()
 
     def register_hook(self, hook: Hook, stage: Enum | None = None) -> None:
         """Register a hook and warn about sub-stage-only lifecycle stages.
@@ -4321,13 +4917,13 @@ class FusedStage(BaseDynamics):
     ) -> torch.Tensor:
         """Mark graphs that need force repriming after a status change.
 
-        A graph is re-primed when it enters a sub-stage whose status code is in
-        ``reprime_on_entry``, or when it leaves, for another sub-stage, one
+        A graph is re-primed when it enters a sub-stage created with
+        ``reprime_on_entry=True``, or when it leaves, for another sub-stage, one
         whose :meth:`~BaseDynamics._stale_on_exit` flags its carried outputs.
         """
         current_status = batch.status.view(-1)[: batch.num_graphs]
         entered = torch.zeros_like(current_status, dtype=torch.bool)
-        for status_code in self.reprime_on_entry:
+        for status_code in self._reprime_status_codes:
             entered.logical_or_(
                 (previous_status != status_code) & (current_status == status_code)
             )
@@ -4347,6 +4943,10 @@ class FusedStage(BaseDynamics):
         """Prepare fused-level and sub-stage hooks for an admitted batch."""
         if self._admission_initialized:
             return
+        if self._pending_graph_indices is None:
+            self._pending_graph_indices = torch.full(
+                (batch.num_graphs,), -1, dtype=torch.long, device=batch.device
+            )
 
         status = batch.status
         if status.dim() == 2:
@@ -4360,6 +4960,11 @@ class FusedStage(BaseDynamics):
             ignore_frequency=True,
         )
         for status_code, dynamics in self.sub_stages:
+            # Admission must not expose a convergence mask from the old batch layout.
+            # Dropping this reference allocates no tensor; the next convergence
+            # check creates a new mask regardless of whether the old one is retained.
+            dynamics._last_converged = None
+            dynamics._pending_graph_indices = self._pending_graph_indices
             dynamics._call_hooks(
                 DynamicsStage.ON_ADMISSION,
                 batch,
@@ -4367,8 +4972,10 @@ class FusedStage(BaseDynamics):
                 ignore_frequency=True,
             )
             dynamics._admission_initialized = True
+            dynamics._pending_graph_indices = None
 
         self._admission_initialized = True
+        self._pending_graph_indices = None
 
     def _step_impl(self, batch: Batch) -> tuple[Batch, torch.Tensor | None]:
         """Internal step implementation (may be compiled).
@@ -4696,6 +5303,8 @@ class FusedStage(BaseDynamics):
         # Lazy state must be created outside the compiled step: in-graph
         # allocations break CUDA-graph replay and fullgraph shape reasoning.
         self._ensure_bookkeeping_fields(batch)
+        # Refill creates a new batch whose lazy pointer cache must be built eagerly.
+        _ = batch.batch_ptr
         for _, dynamics in self.sub_stages:
             dynamics._ensure_state_initialized(batch)
             dynamics._warm_state_levels()
@@ -4911,6 +5520,7 @@ class FusedStage(BaseDynamics):
             # A run is a fresh admission even when the caller deliberately
             # reuses the same Batch object from an earlier run.
             self._admission_initialized = False
+            self._pending_graph_indices = None
             for _, dynamics in self.sub_stages:
                 dynamics._admission_initialized = False
             self._forces_primed = False
@@ -4944,35 +5554,6 @@ class FusedStage(BaseDynamics):
             return batch
         finally:
             self._close_hooks()
-
-    def refill_check(self, batch: Batch, exit_status: int) -> Batch | None:
-        """Replace graduated samples and clear stale convergence indices.
-
-        Delegates to the parent :meth:`BaseDynamics.refill_check` to remove
-        graduated graphs and append replacements from the sampler.  When the
-        batch composition changes, ``_last_converged`` is cleared on this
-        ``FusedStage`` and all its sub-stages so that subsequent hooks do not
-        receive an invalid ``converged_mask``.
-
-        Parameters
-        ----------
-        batch : Batch
-            The current batch with a ``status`` field.
-        exit_status : int
-            Status code indicating graduation.
-
-        Returns
-        -------
-        Batch | None
-            A new batch with graduated graphs replaced by fresh samples,
-            or ``None`` if no active samples remain.
-        """
-        result = super().refill_check(batch, exit_status)
-        # Clear stale convergence indices since the batch configuration has changed
-        self._last_converged = None
-        for _, dynamics in self.sub_stages:
-            dynamics._last_converged = None
-        return result
 
     def __add__(self, other: BaseDynamics) -> FusedStage:
         """Append a sub-stage to this fused stage via ``fused + dyn``.
@@ -5025,7 +5606,6 @@ class FusedStage(BaseDynamics):
             entry_status=self.entry_status,
             compile_step=False,
             compile_kwargs=self.compile_kwargs,
-            reprime_on_entry=set(self.reprime_on_entry),
             by_group=self.by_group,
         )
         # Defer compilation to __enter__ or an explicit .compile() call.
@@ -5128,7 +5708,22 @@ class DistributedPipeline:
             (default) keeps the classic one-rank-per-stage behavior unchanged.
         **dist_kwargs : Any
             Additional keyword arguments for ``torch.distributed.init_process_group``.
+
+        Raises
+        ------
+        ValueError
+            If some stages use ``by_group=True`` and others do not. Groups
+            can only be sent between grouped stages.
+        NotImplementedError
+            If ``mesh`` is given with ``by_group=True`` stages.
         """
+        group_modes = {getattr(stage, "by_group", False) for stage in stages.values()}
+        if len(group_modes) > 1:
+            raise ValueError("All pipeline stages must use the same by_group setting")
+        if mesh is not None and True in group_modes:
+            raise NotImplementedError(
+                "DistributedPipeline with mesh does not support by_group=True stages"
+            )
         dist_kwargs.setdefault(
             "backend", "nccl" if dist.is_nccl_available() else "gloo"
         )
@@ -5265,6 +5860,7 @@ class DistributedPipeline:
         """
         if self._grouped:
             self._setup_grouped()
+            self._warn_unused_result_sinks()
             return
 
         sorted_ranks = sorted(self.stages.keys())
@@ -5335,6 +5931,21 @@ class DistributedPipeline:
                 "FusedStage to apply a per-system step budget.",
                 UserWarning,
                 stacklevel=2,
+            )
+
+        self._warn_unused_result_sinks()
+
+    def _warn_unused_result_sinks(self) -> None:
+        """Warn when the local stage has result sinks but sends results onward."""
+        stage = self.local_stage
+        if stage.next_rank is not None and stage.sinks:
+            warnings.warn(
+                f"Pipeline stage with next_rank={stage.next_rank} has sinks configured, "
+                "but sinks only collect finished results on stages without a "
+                "downstream rank. These sinks will not be written. Use overflow_sinks "
+                "on the receiving stage to store samples waiting for active-batch space.",
+                UserWarning,
+                stacklevel=3,
             )
 
     def _setup_grouped(self) -> None:
@@ -5548,8 +6159,10 @@ class DistributedPipeline:
 
         **Mode 2 (inflight batching):** When the first stage has
         ``inflight_mode=True`` (i.e., a sampler is configured), it builds
-        the initial batch from the sampler and refills graduated samples
-        instead of receiving from a prior stage.
+        batches from the sampler instead of receiving from a prior stage.
+        After sending, the first stage fills available capacity from the
+        sampler. Graduated samples that do not fit the send buffer stay
+        in the batch until a later send and count toward the refill limits.
 
         When ``self.synchronized`` is ``True``, a global
         ``dist.barrier()`` is issued at the end of each step so that no
@@ -5633,19 +6246,10 @@ class DistributedPipeline:
 
                 stage._poststep_sync_buffers(converged_indices)
 
-                if hasattr(stage, "exit_status"):
-                    exit_status = stage.exit_status
-                else:
-                    exit_status = 1
                 if stage.active_batch is not None:
-                    result = stage.refill_check(stage.active_batch, exit_status)
-                    stage.active_batch = result
-                    if result is None:
-                        if self.debug_mode:
-                            logger.debug(
-                                "[rank {}] sampler exhausted, marking done", rank
-                            )
-                        stage.done = True
+                    # Sending already removed the outgoing graphs. Retain all
+                    # others, including unsent graduates, when filling capacity.
+                    stage.active_batch = stage.fill_available(stage.active_batch)
                 else:
                     if self.debug_mode:
                         logger.debug(
@@ -5688,6 +6292,11 @@ class DistributedPipeline:
                 )
             if stage.active_batch is not None:
                 stage._ensure_buffers(stage.active_batch)
+            elif stage._recv_template is not None:
+                # An empty middle stage still sends an empty message so the
+                # downstream receive can complete. Allocate its buffers from
+                # the receive template before any samples arrive.
+                stage._ensure_buffers(stage._recv_template)
 
             stage._prestep_sync_buffers()
             stage._complete_pending_recv()
@@ -5714,10 +6323,12 @@ class DistributedPipeline:
             stage._poststep_sync_buffers(converged_indices)
 
             # Auto-terminate downstream stages: if the upstream is done
-            # and this stage has no remaining work, mark it as done.
+            # and this stage has no active or pending work, mark it as done.
+            # Stored results do not count as work.
             n_active = (
                 stage.active_batch.num_graphs if stage.active_batch is not None else 0
             )
+            n_pending = sum(len(sink) for sink in stage.overflow_sinks)
             # ``_done_tensor`` is indexed by stage slot (pipeline index in grouped
             # mode, global rank classically); the upstream slot is the prior
             # pipeline index (grouped) or the prior global rank (``prior_rank``).
@@ -5731,7 +6342,7 @@ class DistributedPipeline:
                 and upstream_slot >= 0
                 and bool(self._done_tensor[upstream_slot])
             )
-            if upstream_done and n_active == 0 and not stage.done:
+            if upstream_done and n_active == 0 and n_pending == 0 and not stage.done:
                 if self.debug_mode:
                     logger.debug(
                         "[rank {}] upstream rank {} done and no active work, marking done",
@@ -5850,14 +6461,25 @@ class DistributedPipeline:
         dist.init_process_group(**self._dist_kwargs)
         self._dist_initialized = True
 
-    def cleanup(self) -> None:
+    def cleanup(self, *, error: bool = False) -> None:
         """Destroy the ``torch.distributed`` process group.
 
         Only destroys the process group if it was initialized by this
         ``DistributedPipeline`` instance (via :meth:`init_distributed`).  If the
         process group was externally initialized (e.g., by ``torchrun``),
         this method is a no-op.
+
+        Parameters
+        ----------
+        error : bool, optional
+            Set when unwinding an exception. The process group is then left
+            alone: tearing it down blocks while peer ranks are still inside
+            a collective, which would swallow the exception and hang the job.
+            Letting the exception propagate lets the launcher terminate the
+            peers instead. Default ``False``.
         """
+        if error:
+            return
         if self._dist_initialized and dist.is_initialized():
             dist.destroy_process_group()
             self._dist_initialized = False
@@ -5888,7 +6510,9 @@ class DistributedPipeline:
         """Exit the pipeline context manager.
 
         Calls :meth:`cleanup` to destroy the process group if it was
-        initialized by this pipeline.
+        initialized by this pipeline. When the block exits with an
+        exception, the process group is not torn down (see :meth:`cleanup`)
+        and the exception propagates.
 
         Parameters
         ----------
@@ -5899,4 +6523,4 @@ class DistributedPipeline:
         exc_tb : Any
             Exception traceback, if any.
         """
-        self.cleanup()
+        self.cleanup(error=exc_type is not None)

@@ -2,43 +2,24 @@
 
 ## Unreleased
 
-### Fixed (ported from the upstream PR branches)
-
-- Monte Carlo velocities follow the atoms and conserve each system's total
-  momentum. Swaps (`Kawasaki`, `NonlocalSwap`, `RelaxedSwap`, `NCMCSwap`)
-  exchange the two atoms' velocities with their species, conserving kinetic
-  energy and momentum exactly; `NCMCSwap` no longer redraws them.
-  Transmutations (`SGC`, `VCSGC`) rescale the atom's velocity by
-  `sqrt(m_old / m_new)` (same kinetic energy), then remove the momentum change
-  uniformly from the system's atoms. Before, velocities were left unchanged
-  while the mass changed, which biased the MD that followed and let the
-  centre-of-mass momentum drift.
-- Monte Carlo masses: the species-to-mass lookup is per system, so a custom
-  mass in one system no longer reaches another.
-- Monte Carlo restarts: `state_dict` / `load_state_dict` carry the generator
-  state, the mass lookup and the acceptance counters (also through an
-  immediate re-save), and restoring drops the cached acceptance baseline;
-  a restored run continues exactly as an uninterrupted one.
-- `Kawasaki.refresh_energy` rebuilds the proposal graph, like `synchronize`.
-- `FusedStage`: a graph leaving a Monte Carlo sub-stage after a rejected trial
-  is re-primed before its first MD update instead of carrying the undone
-  trial's forces (`BaseDynamics._stale_on_exit`).
-- `HybridMCMD`: zero-step MD blocks (the initial evaluation and `md_steps=0`)
-  run MD's admission and compute hooks, so neighbour-list models work from a
-  fresh batch; `run` stays on the caller's CUDA stream, so the returned batch
-  is ready for it.
-- `CampaignSpec.delta_mu_scan_runs(start_after=...)` also gates the branch
-  seeds.
-- UMA: a `backbone.moe_layer_type` in `overrides` goes through the same safety
-  checks as the `moe_layer_type` argument.
-- UMA domain decomposition handles the per-layer charge/spin channel balancing
-  of UMA 1.2+ checkpoints (`charge_balanced_channels`, e.g. `uma-s-1p2p1`):
-  channel sums and atom counts now cover owned atoms only and are all-reduced
-  across ranks. Before, UMA 1.2+ checkpoints gave wrong energies and forces
-  under domain decomposition.
-
 ### Added
 
+- `UMAWrapper.from_checkpoint(moe_layer_type=...)`: unmerged UMA backbones
+  (`merge_mole=False`, as SGC / VC-SGC requires) run their mixture-of-experts
+  layers through the `fairchem_cpp` `segment_mm` extension (fairchem's
+  `moe_layer_type="dgl"`) instead of fairchem's per-system Python loop.
+  `"auto"` (default) uses it for registered `uma-*` checkpoints without
+  compile whenever it is installed and warns otherwise;
+  `NVALCHEMI_UMA_MOE_LAYER_TYPE=dgl` makes a missing extension an error.
+  Merged (`merge_mole=True`) and checkpointed (`activation_checkpointing=True`)
+  settings always use the loop, with a warning when `"dgl"` was asked for:
+  fairchem cannot merge `MOLEDGL` layers, and `segment_mm` fails past the first
+  131,072-edge checkpointing chunk (~2,300 bulk atoms).
+  A100, 500 atoms: SGC-NPT hybrid 1.28x faster per block for one walker and
+  1.53x for four, ~15% more GPU memory. `UMAWrapper.moe_layer_type` and
+  `mole_layer_counts` report the layers built. Availability is read from
+  `fairchem...nn.mole.fairchem_cpp_found` (a real import): the same-named flag in
+  `mole_utils` is unconditionally True in fairchem 2.22-2.24.
 - MC method variants for equilibration-cost comparisons against hybrid MC-MD:
   `nvalchemi.mc.Displacement` (off-lattice Metropolis, single-atom or collective
   moves) and `CompositeMC` (mix move types per step, e.g. displacements +
@@ -59,61 +40,191 @@
   preset names and `key=value` specs now default to
   `internal_graph_gen_version=3` (nvalchemi-toolkit-ops neighbor list, faster
   on one GPU); `InferenceSettings` instances are taken as given.
-- `UMAWrapper.from_checkpoint(moe_layer_type=...)`: unmerged UMA backbones
-  (`merge_mole=False`, as SGC / VC-SGC requires) run their mixture-of-experts
-  layers through the `fairchem_cpp` `segment_mm` extension (fairchem's
-  `moe_layer_type="dgl"`) instead of fairchem's per-system Python loop.
-  `"auto"` (default) uses it for registered `uma-*` checkpoints without
-  compile whenever it is installed and warns otherwise;
-  `NVALCHEMI_UMA_MOE_LAYER_TYPE=dgl` makes a missing extension an error.
-  Merged (`merge_mole=True`) and checkpointed (`activation_checkpointing=True`)
-  settings always use the loop, with a warning when `"dgl"` was asked for:
-  fairchem cannot merge `MOLEDGL` layers, and `segment_mm` fails past the first
-  131,072-edge checkpointing chunk (~2,300 bulk atoms).
-  A100, 500 atoms: SGC-NPT hybrid 1.28x faster per block for one walker and
-  1.53x for four, ~15% more GPU memory. `UMAWrapper.moe_layer_type` and
-  `mole_layer_counts` report the layers built. Availability is read from
-  `fairchem...nn.mole.fairchem_cpp_found` (a real import): the same-named flag in
-  `mole_utils` is unconditionally True in fairchem 2.22-2.24.
-- `benchmark/uma_efficiency`: planner recalibrated on 62 measured cells (108-2048 atoms,
-  widths 1-16): per-walker time overhead, linear memory (no size ramp), SGC-NPT
-  walker-dependent memory with a 70% budget; new `fit_calibration.py` refits
-  `calibration.json` from efficiency-matrix results.
-- Agent skills `nvalchemi-uma-submission` (UMA inference settings, batch width,
-  memory and Slurm jobs for MC / MD / hybrid runs) and `nvalchemi-sgc-phase-boundary`
-  (phase boundaries and T-x boundary tracing from SGC data), with their tools:
-  `benchmark/uma_efficiency/` (planner, measured calibration, driver and job
-  templates, efficiency-matrix runner, MC / MD / hybrid / memory / MoLE
-  benchmarks) and `benchmark/phase_boundary/` (isotherm analysis, synthetic
-  data, tracer self-test). `benchmark/hybrid_sgc_npt/boundary_tracer.py` is now
-  the canonical tracer copy.
-- GPU-resident canonical (`Kawasaki`) Monte Carlo with fixed-composition
-  nearest-neighbour site-swap moves. The proposal graph is a short-range
-  cutoff neighbor search independent of the energy model's own interaction
-  neighbor list, so it stays valid on the disordered geometry produced by a
-  finite-temperature MD block.
-- GPU-resident canonical `NonlocalSwap` Monte Carlo: exchanges the species of
-  two unlike atoms anywhere in a graph (no neighbour graph), so one accepted
-  move carries a solute across the system, e.g. between a nanoparticle's core
-  and surface. The draw (a uniform atom, then a uniform atom of another
-  species) is symmetric at fixed composition, so plain Metropolis is exact;
-  device-only, with an exact-enumeration detailed-balance test.
-- GPU-resident binary variance-constrained semi-grand-canonical (`VCSGC`)
-  Monte Carlo (Sadigh et al., Phys. Rev. B 85, 184203, 2012). It reuses `SGC`'s
-  single-site transmutations with a quadratic concentration constraint, so a
-  graph can be held at any composition, including inside a miscibility gap,
-  and returns the free-energy slope `mu_B - mu_A = reference - phi - 2 kappa cbar` from
-  the mean concentration. Parametrised by `phi` or `target_concentration`, with
-  an intensive `kappa` (eV); scalar or per-graph parameters. An optional
-  `reference_exchange_potential` centres the constraint on a calibrated
-  `mu_B - mu_A`; machine-learned potentials need it, because their eV-scale
-  per-element energy offsets otherwise drive the walker to one end member.
-- GPU-resident semi-grand-canonical (`SGC`) Monte Carlo with model-energy
-  evaluation, a hybrid MC-MD block scheduler, and generic simulation capacity
-  planning that emits serial overflow waves across requested GPUs.
-- `RunSpec` / `CampaignSpec` dependency graphs with cooling-branch generation,
-  checkpointed final atomic states, ready-batch GPU-wave planning, and
-  per-graph SGC chemical-potential reservoirs.
+
+- `DistributedPipeline` supports grouped dynamics, including NEB, with
+  complete-path transfers and preserved optimizer state. Transfer capacities
+  apply to complete paths.
+- Single-device in-flight NEB batching via `NEB.run(sampler=..., sinks=...)`
+  with `SizeAwareSampler(by_group=True)`. The updated
+  `examples/advanced/11_batched_neb.py` demonstrates path refilling and
+  compares energy barriers with the static run.
+- `SizeAwareSampler(field_defaults=...)` fills missing node, edge, or system
+  fields on loaded samples so optional fields survive packing. Samples are
+  now modified in place when loaded, including grouped samples, which are no
+  longer cloned.
+- `Batch.concatenate()` combines several batches in one pass.
+- Add the `nvalchemi-toolkit` agent skill under `skills/nvalchemi-toolkit/`: one
+  `SKILL.md` that scopes a request and routes to six task notes (data, models,
+  dynamics and optimization, training, generative workflows, and composition
+  and extension). It replaces the 14 skills under `.claude/skills/`, which are
+  removed from the repository.
+- **Monte Carlo samplers** (`nvalchemi.mc`): GPU-resident, batched
+  `BaseMonteCarlo` with one proposal per active graph per step.
+  - `SGC`: semi-grand-canonical single-site transmutations; scalar or per-graph
+    chemical-potential reservoirs.
+  - `VCSGC`: binary variance-constrained SGC (Sadigh et al., Phys. Rev. B 85,
+    184203, 2012), holding a graph at any composition, including inside a
+    miscibility gap, and returning `mu_B - mu_A = reference - phi - 2 kappa cbar`.
+    Parametrised by `phi` or `target_concentration` with an intensive `kappa`
+    (eV); `reference_exchange_potential` centres the constraint on a calibrated
+    `mu_B - mu_A`, which machine-learned potentials need.
+  - `Kawasaki`: fixed-composition nearest-neighbour swaps on a short-range
+    proposal graph independent of the model's neighbour list. By default only
+    unlike-species pairs are drawn, with the Metropolis-Hastings factor
+    `n(x)/n(x')` over unlike-pair counts, so no evaluation is spent on a swap
+    that cannot change the state.
+  - `NonlocalSwap`: fixed-composition swaps of two unlike atoms at any
+    distance, so one accepted move carries a solute across the system, e.g.
+    between a nanoparticle's core and surface. Each step draws, per system, one
+    atom uniformly from all its atoms and a second uniformly from the atoms of
+    another species; no neighbour graph is built or kept between steps. The
+    pair probability depends only on the species counts, which a swap
+    preserves, so plain Metropolis is exact. Single-species systems are skipped.
+  - Proposals, acceptance and rejection run on the device with no
+    device-to-host synchronization per step (no data-dependent indexing), and
+    temperatures, species and chemical potentials are cached on the device.
+  - Accepted moves update `atomic_masses` to the new species' mass in that
+    system (custom per-species masses are kept and never cross between
+    systems), so MD after MC integrates with the right mass.
+  - Velocities follow the atoms and conserve each system's total momentum:
+    swapped atoms exchange velocities with their species (kinetic energy and
+    momentum exact); a transmuted atom's velocity is rescaled by
+    `sqrt(m_old / m_new)` (same kinetic energy) and the momentum change is
+    removed uniformly from its system.
+  - `state_dict` / `load_state_dict` carry the generator state, the per-system
+    mass lookup and the acceptance counters, so a restored run continues
+    exactly as an uninterrupted one.
+  - Samplers compose with MD in a `FusedStage` (`mc + md`), each acting on its
+    own graphs within one shared forward pass. A graph leaving MC after a
+    rejected trial is re-primed before its first MD update; after an accepted
+    trial its forces carry over. Sub-stages flag such graphs through
+    `BaseDynamics._stale_on_exit`.
+- **Hybrid MC-MD** (`nvalchemi.hybrid.HybridMCMD`): alternates MC and MD
+  blocks on one batch (e.g. SGC-NPT), refreshing forces and stress after each MC
+  block. `mc_energy_only=True` runs MC with energy-only outputs; MC and MD may
+  use separate models of one potential, with the MC baseline re-evaluated per
+  block. `before_md_block` / `after_md_block` hooks, `run(on_block=...)` for
+  per-block observables and early stopping, and `md_steps=0` for MC-only blocks.
+- **Batch planning** (`nvalchemi.scheduling.SimulationBatchPlanner`): profiles
+  a workload at candidate batch widths (CUDA memory, throughput), recommends a
+  width, extrapolates to GPUs of different memory, and packs runs into per-GPU
+  waves.
+- `examples/advanced/17_uma_hybrid_sgc_npt.py`: efficient UMA SGC-NPT with
+  `HybridMCMD` (energy-only MC, unmerged `segment_mm` MoLE layers, a planned
+  batch of walkers at several chemical potentials).
+
+### Changed
+
+- Update `README.md` and `docs/userguide/agent_skills.md` to install the agent
+  skill from the NVIDIA skills catalog
+  (`npx skills@latest add nvidia/skills --skill nvalchemi-toolkit`), with an
+  interactive selector for Codex, Claude Code, and Pi, an update command, and
+  separate instructions for users and for developers working in a clone.
+- Add documentation, repository, issues, and changelog links to the package
+  metadata (`[project.urls]`), and mention the agent skill on the documentation
+  landing page.
+- **`UMAWrapper` computes only the derivatives `active_outputs` asks for.**
+  `model_config.active_outputs = {"energy"}` switches off fairchem's
+  forces/stress autograd for that call instead of computing and discarding them;
+  `{"energy", "forces"}` also skips the strain derivative. The predict unit is
+  restored after every call, so a `FAIRChemCalculator` or another wrapper
+  sharing it is unaffected. Checkpoints with direct forces or stress, or an
+  unrecognised fairchem layout, keep computing everything with a one-time
+  `UserWarning`. Measured on an A100 for energy-only Monte Carlo on Au-Pt: 2.1x
+  per step for site swaps under `turbo`, ~1.4x for transmutations.
+- **`UMAWrapper.from_checkpoint` accepts a `key=value` settings spec**, e.g.
+  `"compile=false,merge_mole=false,tf32=true,activation_checkpointing=false"`,
+  besides preset names and `InferenceSettings` instances. Values are converted
+  to each field's type; unknown fields and values that do not fit raise
+  `ValueError`. Such a spec can express combinations no preset covers, e.g.
+  eager, unmerged inference with TF32 and no activation checkpointing for
+  composition-changing Monte Carlo: 2.75x faster per step than the `"batch"`
+  preset (with energy-only evaluation) and the same sampled chain.
+
+### Breaking Changes
+
+- Custom `DataSink.drain` overrides must accept `max_samples: int | None = None`.
+  Pipeline refills now pass `max_samples=`. Overrides using `drain(self)` must
+  update their signature and honor the limit, leaving remaining samples stored
+  in order.
+
+### Fixed
+
+- **`UMAWrapper` forces static compile shapes only under domain
+  decomposition.** It forced `torch.compile(dynamic=False)` on fairchem's compile
+  for every compiled run, a domain-decomposition requirement (fixed-shape caps).
+  Single-process runs now keep fairchem's `dynamic=True` compile. The new
+  `compile_shapes` argument (`"auto"`, `"static"`, `"dynamic"`) of `UMAWrapper` /
+  `UMAWrapper.from_checkpoint`, or `NVALCHEMI_UMA_COMPILE_SHAPES` with `"auto"`,
+  overrides it. Static shapes made compiled MD recompile on every edge-count
+  change (32 recompiles, ~20 min, then uncompiled speed). With dynamic shapes,
+  compiled MD stays compiled. At 500 atoms on A100-SXM, steady state:
+  - turbo NPT 1.42x and Kawasaki-NPT 1.32x faster than merge without compile,
+    with ~30% less memory;
+  - SGC-NPT compile without merge 1.06x faster, with ~12% less memory;
+  - each pays a 2-5 min compile per run.
+- UMA domain decomposition (halo and node-partition) handles the per-layer
+  charge/spin channel balancing of UMA 1.2+ checkpoints
+  (`charge_balanced_channels`): the per-system channel sums and atom counts now
+  cover owned atoms only and are all-reduced across ranks. Before, each rank
+  summed its owned + ghost rows, so UMA 1.2+ checkpoints gave wrong energies and
+  forces under DD (uma-s-1p2 on 864-atom bcc Fe, 2 A100s: compiled halo energy
+  2.0 eV off, node-partition forces up to 0.94 eV/A off); uma-s-1p1 has no
+  balanced channels and was unaffected.
+- `DistributedPipeline` sends that reach the send buffer's atom or edge
+  capacity send the graduates that fit and keep the rest for a later send.
+  Samples that cannot fit an empty buffer raise `ValueError` with their sizes
+  and the `BufferConfig` capacities.
+- Plain pipeline stages detect graphs finished by status-setting hooks and
+  send them downstream or write them to final result sinks.
+- `HostMemory`, `GPUBuffer`, and `ZarrData` omit temporary neighbor data so
+  samples with different neighbor widths can be stored together. This covers
+  stage sinks, direct writes, and DomainParallel snapshot hooks. Live batches
+  keep their neighbor tensors.
+- Received pipeline samples bypass template-buffer copies so missing outputs
+  trigger force priming. Remove the unused receive staging buffer and its
+  per-step zeroing.
+- Distributed pipelines retain and retry graduates that do not fit the send
+  buffer. `fill_available()` fills free batch capacity from the sampler without
+  removing unsent graduates. Plain pipeline stages initialize missing `status`
+  on hand-built batches so unsent graduates stay frozen. Standalone dynamics
+  behavior is unchanged.
+- Pipeline receive templates retain their field layout when stages add
+  bookkeeping fields to incoming batches.
+- `DistributedPipeline` no longer drains finished results back into
+  computation. Received samples that do not fit wait in a new
+  `overflow_sinks` list on the receiving stage, a private unbounded `HostMemory`
+  by default. Bounded host/GPU overflow storage raises when full rather than
+  making upstream stages wait. Pipeline setup warns about result `sinks` on
+  stages with a downstream rank.
+- `DataSink.drain(max_samples=...)` limits refills to the oldest samples that
+  fit, and `HostMemory` leaves the remaining samples in place without copying
+  or rewriting them.
+- `Batch.append()` discards unused buffer rows. Pass `assume_compact=True` to
+  skip this for compact inputs. `HostMemory.write()` trims padding before
+  copying to CPU.
+
+- The fine-tuning guide now passes `--checkpoint-index` to
+  `nvalchemi-training spec resume`, the flag the CLI accepts.
+- Atom migration under `DomainParallel` no longer reshards neighbor-list arrays
+  (`neighbor_matrix`, `neighbor_matrix_shifts`, `num_neighbors`). They are
+  rebuilt after the move, and ranks that had grown `max_neighbors` to different
+  widths stalled in the exchange.
+- Halo ghost selection for an owned atom that sits past a periodic face of a
+  split axis. `DomainParallel` leaves the split axes unwrapped, and the
+  receivers that share the owner's grid coordinate on that axis get no lattice
+  image there, so such an atom was never offered to them as a ghost and their
+  forces missed a neighbor inside the cutoff. This happens from the first
+  step, not only in long runs: a crystal built with atoms exactly on the
+  domain faces (the hexagonal SiO2 cells, for example) has atoms cross those
+  faces in the first integrator step. Ghost selection now canonicalizes
+  fractions around the owner's own domain instead of into [0, 1), so the atom
+  stays adjacent to its owner for every receiver.
+
+## 0.3.0
+
+### Added
+
 - Add `nvalchemi.csp` modules for molecular crystal-structure prediction
   applications, including random rigid-molecule packing, atom-bounded radial
   matching, and greedy de-duplication for `Batch` and loader-backed pools,
@@ -171,10 +282,10 @@
 - Add `DynamicsStage.ON_ADMISSION` to `BaseDynamics`, enabling hooks to
   initialize per-system state once when a batch is admitted, before force
   priming and outside compiled fused steps.
-- `FusedStage(reprime_on_entry=...)` — status codes whose newly entering
-  graphs skip one integrator update so the shared compute and target-stage
-  `AFTER_COMPUTE` hooks can refresh forces under the new stage's context
-  before it advances them.
+- `reprime_on_entry` on dynamics, used by `FusedStage`, distributed pipeline
+  stages, and `DomainParallel`. Graphs entering with these status codes skip one
+  integrator update so their forces are refreshed under the new stage's context.
+  Resident graphs are unaffected.
 - **Batched minimum-energy path (MEP) workflows**: the new
   `nvalchemi.dynamics.mep` subpackage provides endpoint interpolation with
   optional alignment, IDPP initialization, and a GPU-first `NEB` strategy for
@@ -236,37 +347,23 @@
   `nvalchemi.training._spec_utils.dataset_spec_dict`,
   `dataset_from_spec_dict`, and `DatasetRef`; and
   `nvalchemi._serialization.MeasurementRecord`.
+- **On-policy trajectory lifetime** — `OnPolicySettings.max_trajectory_steps`
+  (default `None`, off) caps how many propagator steps a generated
+  trajectory runs; one that reaches it is stored once, retired, and
+  backfilled from the initial structures, so an MD propagator rotates through
+  its seed pool. It enables the lifecycle on its own and composes with `fmax`.
+  Its backfill stops at a row that does not fit the room left; an
+  `InitialStructures` row larger than the whole `max_atoms`/`max_edges`
+  budget is passed over with a warning (`oversized_rows`) instead of parking
+  the source.
+- **On-policy divergence quarantine** — `OnPolicySettings.quarantine_diverged`
+  (default `False`, off) zeroes a diverged graph's velocities and forces and
+  makes its positions finite on the step it is flagged. A frozen graph is
+  still evaluated by the propagator until the segment boundary retires it, so
+  without this a non-finite geometry can reach the model's neighbor-list
+  construction; the sanitized frame is never captured.
 
 ### Changed
-
-- `HybridMCMD.run(batch, n_blocks, on_block=fn)` calls `fn(batch, block)` after
-  every block (returning `True` stops early), and the new `after_md_block` hook
-  runs after each MD block before MC adopts the energy; `run_md_block` is the
-  public MD half of a block. The benchmark drivers (`run_campaign.py`,
-  `run_vcsgc_scan.py`, `uma_melting_coexistence.py`) use these instead of
-  private copies of the block loop, which also skipped `before_md_block`.
-- `CampaignSpec` computes its topological order and `by_id` index once
-  (Kahn's algorithm) instead of on every `ready()` / `complete()` call, which
-  was quadratic in the campaign size; new `CampaignSpec.is_ready`.
-- Removed the `nvalchemi.hybrid` planner aliases (`HybridBatchPlanner`,
-  `WalkerAssignment` and the re-exported planning types); import
-  `SimulationBatchPlanner`, `RunAssignment`, `BatchMeasurement` and
-  `BatchMemoryEstimate` from `nvalchemi.scheduling`.
-- Benchmark cleanup: removed one-off debugging and profiling scripts
-  (`debug_npt_then_sgc*.py`, `hybrid_diagnostic.py`, `profile_mole_overhead.py`,
-  `check_mole_layer_type.py`, `memory_profile_matrix.py`), the generated
-  `tracer_selftest/` outputs, and `_uma_inference.py` (superseded by
-  `UMAWrapper`'s `key=value` settings specs and `active_outputs` gating);
-  `export_structures.py` now also converts a single checkpoint (replacing
-  `local_export_structure.py`). `AGENTS.md` gains a simulation-setup map.
-- `benchmark/hybrid_sgc_npt/run_campaign.py` is split into `campaign_lib.py`
-  (constants, `make_workload`, observables and equilibration gate, reference
-  calibration, `NvalchemiTraceEngine`) and the campaign CLI; the other drivers,
-  benchmarks and tests import `campaign_lib`. Helpers shared across scripts lose
-  their leading underscore (`equilibration_gate`, `run_hybrid_with_observables`,
-  `npt_wrap_hooks`, `wrap_batch_positions`, `cell_volumes`, `pt_fraction_per_graph`,
-  `batch_means_se`; `_pure_element_endpoint` becomes `pure_element_state`), and
-  `--no-mc-energy-only` is passed explicitly instead of through a module global.
 
 - The `check_fp_dtype_consistency` cast warning fires once per distinct
   `(field, source dtype, target dtype)` cast per process instead of on every
@@ -675,6 +772,17 @@
 
 ### Breaking Changes
 
+- `MACEWrapper` and `MACEWrapper.from_checkpoint` take a `train` argument
+  (default `False`), matching `UMAWrapper`. By default the weights are now
+  frozen and the wrapper is in eval mode, which is lossless for autograd forces.
+  Full-model training and fine-tuning must pass `train=True`; with a frozen
+  wrapper, `TrainingStrategy` and `FineTuningStrategy` raise "no trainable
+  parameters" unless parameters are selected explicitly (`trainable_patterns`,
+  trainable module patches) or added through PEFT such as LoRA. The `spec run`
+  CLI and the `load_checkpoint(adapter="mace")` adapter pass `train=True` (the
+  adapter accepts a `train` option to override it).
+  `from_checkpoint(compile_model=True)` no longer freezes the weights itself:
+  `train` and `compile_model` are independent.
 - `MACEWrapper` no longer declares or passes through an ordinary `"hessian"`
   model output. Custom MACE modules that relied on the raw upstream value must
   use `hessian_vector_product()`, `prepare_hessian()`, or `compute_hessian()` for
@@ -682,38 +790,55 @@
 
 ### Fixed
 
-- `UMAWrapper` derivative gating left a shared predict unit pruned after an
-  energy-only call, so a `FAIRChemCalculator` or a second wrapper on the same
-  unit silently lost forces and stress. Gating now wraps each `predict()` call
-  and restores the as-loaded flags and task tables on exit (also on error),
-  re-applied to the live model so a mid-run fairchem rebuild is still gated.
-  `key=value` inference settings are converted to each field's declared type
-  and reject values that do not fit.
-- `RunSpec` is hashable (identity fields; `metadata` excluded), so runs work in
-  sets and as dict keys; the generated hash failed on its mapping views.
-- Monte Carlo samplers follow the status-aware dynamics hook lifecycle:
-  admission once, the step's active-graph mask passed to hooks and `compute`,
-  and `ON_GRADUATE` dispatch, as in `BaseDynamics.step`.
-- `examples/advanced/17_uma_hybrid_sgc_npt.py` exits with a setup hint when the
-  gated UMA checkpoint is unavailable, uses the recommended SGC settings with
-  energy-only MC, and writes checkpoints to a fresh temporary directory.
-- `HybridMCMD` evaluated the model twice at the start of every MD block: an
-  explicit `md.compute` followed by `md.run`, which primes forces itself since
-  the dynamics hook-order fix (#182). One evaluation per block is saved
-  (e.g. 11 -> 9 model calls for 2 blocks of 3 MD steps); trajectories are
-  unchanged. The same redundant call is removed from the benchmark drivers.
-- `HybridMCMD` with `md_steps=0` (rigid-lattice MC, e.g. `run_mu_ladder.py`
-  plans with `md_steps_per_block: 0`) raised `ValueError: n_steps must be
-  positive` from `md.run(n_steps=0)`; MC-only blocks now skip MD, and an
-  `after_md_block` hook still gets a fresh force/stress evaluation.
-- `SGC`, `Kawasaki` and `NonlocalSwap` proposals and rejections used
-  boolean-mask indexing, a device-to-host sync on every MC step despite their
-  "sync-free" docstrings; they now write through `torch.where`. A Python-float
-  temperature was also re-uploaded (a blocking host-to-device copy) at every
-  acceptance; it is now cached on device with the other sampler parameters.
-  The CUDA sync-detection test now covers a full proposal + acceptance for all
-  four samplers.
-
+- `MLIPSpec.with_adapters`, `with_compile` and `merge` no longer reset
+  `gp_replicate_geometry` to its default, so a spec that runs the wrapper on the
+  replicated geometry keeps doing so. `merge` raises `ValueError` when the two
+  specs disagree on it.
+- `DomainParallel.partition` now closes the model from a previous `partition`
+  before building the new one. The old model's adapter restore could otherwise
+  run after the new model had installed its own and put the stock functions back
+  over them, so a compiled run on a second system silently lost its decomposition
+  adapters.
+- AIMNet2's domain-decomposition adapters (`mol_sum` and the Coulomb heads) no
+  longer break a plain forward made while a decomposed AIMNet2 model is open.
+  Outside a decomposed forward they now give the stock result.
+- `Batch.put` now copies selected graphs from sources larger than the buffer's
+  remaining graph capacity and marks the indices of copied source graphs in
+  `copied_mask`. A source that is itself a pre-allocated buffer no longer
+  needs room for its unused graph slots, and those slots are never copied.
+- Fix pipeline transfers with `BufferConfig(num_edges=0)` by omitting edges
+  from transport. Received graphs are appended to the active batch instead of
+  rebuilding it, so resident graphs keep their edges and other fields, and the
+  batch stays on its device.
+- The `DistributedModel` error for a loader-compiled wrapper whose spec has no
+  `CompilePolicy` no longer recommends `compile=True`, which needs the same
+  policy; it now advises building the wrapper without compiling it, or adding a
+  `CompilePolicy`.
+- `DistributedModel(..., compile=True)` on an eagerly loaded `MACEWrapper` no
+  longer compiles weight-gradient work: the weights are frozen by default, so
+  the compiled backward differentiates positions only.
+- Generic model specs record a constructor argument that shares its name with an
+  inherited method (such as `train` on an `nn.Module`) from the private
+  attribute that stores it, instead of the bound method.
+- `NeighborListHook` with `skin > 0` crashed on the first step when
+  `batch_cluster_tile` was used, which the method selector picks by default
+  for batched float32 full lists. The per-system tile state that
+  toolkit-ops needs for partial rebuilds is now allocated.
+- Validate a tensor `atom_categories` as a tensor first, instead of trying
+  `list[AtomCategory]` element by element. This removes one `Tensor.item()`
+  (a device sync on CUDA) per atom from `AtomicData` construction,
+  `AtomicData.to` and `Batch.get_data` / `Batch.to_data_list`.
+- `NeighborListHook` capped the cell list of a single system at 8192 cells,
+  the toolkit-ops default for batches. toolkit-ops supports up to 524288
+  cells for a single system, and its method selection assumes that cap.
+  Large single systems were therefore given a coarse grid, which made
+  neighbor-list builds considerably slower. The single-system cap is now used
+  when the hook builds a cell list for one system.
+- `NVTNoseHoover`, `NPT`, and `NPH` now size the thermostat and barostat state
+  of systems admitted mid-run (inflight refill or pipeline receive) from each
+  system's own atom count, as for the first batch, instead of the batch
+  average. Arrivals far from the average size were thermostatted to the wrong
+  temperature and given the wrong barostat mass.
 - Enable periodic stress outputs for `UMAWrapper` with `task_name="omol"`,
   convert stress to the configured base precision, and preserve dynamic
   compilation when graph padding is inactive. Cell-less OMol inputs remain
@@ -723,6 +848,32 @@
   remains unchanged.
 - `AlignCellHook` no longer fails under `FusedStage` when positions require
   grad, and compiles with `fullgraph=True`.
+- `WrapPeriodicHook` no longer fails under `FusedStage` when positions
+  require grad: `wrap_positions_into_cell` now performs its in-place write
+  under `torch.no_grad()`.
+- `WrapPeriodicHook` and `wrap_positions_into_cell` now apply `pbc[i]` to
+  lattice vector `i` instead of Cartesian axis `i`. With mixed `pbc` on a
+  triclinic cell, atoms moved by a vector that was not a lattice translation.
+  A `pbc` that does not have 3 flags per graph now raises a `ValueError`.
+- **`UMAWrapper` folds positions into the periodic cell before every
+  evaluation.** It passed raw positions to fairchem, whose periodic graph
+  builder scans only image offsets of +-ceil(cutoff x inverse plane spacing)
+  around the positions it is given and so relies on wrapped input (fairchem's
+  own `AtomicData.from_ase` wraps first). NPT does not fold coordinates back, so
+  in long MD runs without `WrapPeriodicHook` atoms that drifted about a cell
+  length apart in unwrapped coordinates lost their minimum-image pair: UMA
+  silently dropped those interactions and atoms could collapse onto each other
+  (seen in Au-Pt hybrid MC-MD NPT runs at 1200-1400 K, where every collapsed
+  pair needed an image offset beyond +-1). `adapt_input` now shifts each atom by
+  whole lattice vectors along its system's periodic directions, on a copy handed
+  to fairchem only: `data.positions` keeps its continuous coordinates,
+  non-periodic (vacuum) directions are left alone, and gradients pass through
+  unchanged. The shift follows a strained cell, so autograd stress (e.g. in a
+  `PipelineGroup` with `use_autograd=True`) is unaffected. Energies, forces
+  and stress are unchanged for correctly wrapped inputs. Zero vectors of a
+  supplied cell (1D and 2D systems) are first completed with orthonormal unit
+  vectors, as fairchem's own `from_ase` does, so such systems fold along their
+  periodic axes and fairchem gets a non-zero cell volume.
 - **Dynamics hook lifecycle** — fused-level hooks now fire at the
   `BEFORE_PRE_UPDATE`, `AFTER_PRE_UPDATE`, `BEFORE_POST_UPDATE`, and
   `AFTER_POST_UPDATE` boundaries, and sub-stage `BEFORE_COMPUTE` hooks now
@@ -733,6 +884,35 @@
 - **`FusedStage` force priming** — a dynamics instance's own adaptive
   optimizer state (e.g. FIRE's per-graph `dt`/`alpha`/step counters in
   `self._state`) is now preserved across masked `pre_update`/`post_update` calls.
+- `DistributedPipeline` now admits systems received by a `FusedStage` at its
+  `entry_status`, fixing downstream stages that never terminated, and no longer
+  hangs in teardown when a rank raises.
+- The on-policy divergence hook runs ahead of the trajectory-age hook, so a
+  graph that diverges on the step its lifetime ends is judged while still
+  moving and quarantined like any other diverged graph.
+- `NVTLangevin` derives the per-atom system ids from the batch on every step
+  instead of caching them until the atom count changes. A replacement batch
+  with the same atom count but fewer or reordered systems (the on-policy
+  backfill, for example) read another system's `dt`, temperature, and
+  friction, or rows past the end of the integrator state.
+- Teacher scoring restores the `requires_grad` flag of every batch field, not
+  only the declared autograd inputs, and `ReplayBuffer.extend` runs without
+  autograd. A teacher that enabled gradients on `cell` (a stress head) left a
+  retired on-policy frame carrying the flag, so an evicting buffer write
+  chained the resident frames to one graph node and the second training step
+  failed with "backward through the graph a second time".
+- **`FusedStage` step budgets** — a non-final sub-stage without a
+  `convergence_hook` is now ended by its `n_steps` alone. It was given the
+  default `fmax < 0.05` criterion before, so in
+  `FIRE2 + NVTLangevin(n_steps=...) + NVE(n_steps=...)` the NVT stage ran
+  0 steps (#238). A non-final sub-stage with neither raises a `UserWarning`.
+- `NeighborListHook` also runs at `DynamicsStage.ON_ADMISSION` and re-derives
+  its neighbor width, buffers, and skin reference for the admitted systems. An
+  inflight refill or pipeline receive that kept the atom and graph counts left
+  them sized for the old systems, so MATRIX models silently lost neighbors
+  and computed wrong energies and forces. A change in graph count alone now
+  re-derives them too, and multi-source pipeline neighbor hooks reset every
+  source.
 
 ### Deprecated
 
@@ -852,103 +1032,7 @@
   `"batch"` preset. See the
   `examples/advanced/09_uma_nve.py` NVE/NVT/NPT walkthrough.
 
-### Changed
-
-- **`benchmark/hybrid_sgc_npt/run_campaign.py` compiles hybrid runs by default.**
-  `--inference-settings` now defaults to `auto`: compile without merge
-  (`INFERENCE_SETTINGS_COMPILED`) when the run has MD blocks, and the uncompiled
-  `INFERENCE_SETTINGS` for pure SGC (`--md-steps-per-block 0`), where compile
-  measured slower. SGC-NPT runs 1.06x faster with ~12% less memory after a ~2 min
-  compile per process. `INFERENCE_SETTINGS` itself, which other scripts import,
-  is unchanged.
-- **`UMAWrapper` computes only the derivatives `active_outputs` asks for.**
-  `model_config.active_outputs = {"energy"}` now switches off fairchem's
-  forces/stress autograd (the `regress_config` flags plus the matching entries
-  in both task tables), instead of computing them and discarding the result;
-  `{"energy", "forces"}` also skips the strain derivative. Changes apply on the
-  next forward and are reversible; checkpoints with direct forces or stress, or
-  an unrecognised fairchem layout, keep computing everything with a one-time
-  `UserWarning`. Measured on an A100 for Monte Carlo: 2.1x per step for
-  `Kawasaki` under `turbo`, ~1.4x for `SGC`.
-- **`UMAWrapper.from_checkpoint` accepts a `key=value` settings spec**, e.g.
-  `"compile=false,merge_mole=false,tf32=true,activation_checkpointing=false"`,
-  besides preset names and `InferenceSettings` instances; unknown fields raise.
-  That spec is now the recommended (and `benchmark/hybrid_sgc_npt/run_campaign.py`
-  default) setting for SGC and SGC-NPT, with energy-only MC on by default there
-  (`--no-mc-energy-only` to disable): 2.75x faster per MC-only SGC step than the
-  `"batch"` preset with the same sampled chain.
-- **`HybridMCMD(mc_energy_only=True)`** narrows the shared model to energy-only
-  for each MC block and restores full outputs for MD. Each MC block re-evaluates
-  its baseline under the same outputs (new `BaseMonteCarlo.refresh_energy`), so
-  acceptance ratios never mix two evaluation paths -- one extra model call per
-  block. The per-block MC step is the new public `HybridMCMD.run_mc_block`;
-  loops that reimplement `run` must call it rather than `mc.run`.
-- **`HybridMCMD` accepts separate MC and MD models.** The shared-model
-  requirement is gone, so each phase can run its own inference path over the
-  same potential -- e.g. an unmerged UMA for SGC trials and a MoLE-merged UMA
-  for MD, which is 1.8-2.2x faster for NPT but valid only at a fixed
-  composition. With two models every MC block re-evaluates its baseline with
-  the MC model instead of adopting MD's energy. The new
-  `before_md_block(batch)` callback runs ahead of each MD block's first force
-  call (the place to re-merge an MD model on the current composition); loops
-  that reimplement `run` call it through `HybridMCMD.prepare_md_block`.
-- **`Kawasaki` proposes only unlike-species pairs** (`unlike_pairs_only=True`,
-  the new default). The species-blind draw spent a model evaluation on every
-  same-species pick -- about half of all steps on an equiatomic fcc alloy --
-  and those proposals cannot change the state. Drawing uniformly from the
-  current unlike pairs makes the proposal probability configuration-dependent,
-  so acceptance now carries the Metropolis-Hastings factor `n(x)/n(x')` over
-  unlike-pair counts; sampling stays exact. A graph whose neighbours are all
-  same-species has no legal move and is excluded from the step's proposals and
-  statistics, so reported acceptance is now acceptance among real moves. Pass
-  `unlike_pairs_only=False` to reproduce runs recorded before this change.
-
 ### Fixed
-
-- **`UMAWrapper` forces static compile shapes only under domain
-  decomposition.** It forced `torch.compile(dynamic=False)` on fairchem's compile
-  for every compiled run, a domain-decomposition requirement (fixed-shape caps).
-  Single-process runs now keep fairchem's `dynamic=True` compile. The new
-  `compile_shapes` argument (`"auto"`, `"static"`, `"dynamic"`) of `UMAWrapper` /
-  `UMAWrapper.from_checkpoint`, or `NVALCHEMI_UMA_COMPILE_SHAPES` with `"auto"`,
-  overrides it. Static shapes made compiled MD recompile on every edge-count
-  change (32 recompiles, ~20 min, then uncompiled speed). With dynamic shapes,
-  compiled MD stays compiled. At 500 atoms on A100-SXM, steady state:
-  - turbo NPT 1.42x and Kawasaki-NPT 1.32x faster than merge without compile,
-    with ~30% less memory;
-  - SGC-NPT compile without merge 1.06x faster, with ~12% less memory;
-  - each pays a 2-5 min compile per run.
-
-  MC-only runs are unaffected: identical block times with static and dynamic
-  shapes.
-- **`UMAWrapper` folds positions into the periodic cell before every
-  evaluation.** It passed raw positions to fairchem, whose periodic graph
-  builder scans only image offsets of +-ceil(cutoff x inverse plane spacing)
-  around the positions it is given and so relies on wrapped input (fairchem's
-  own `AtomicData.from_ase` wraps first). Neither NPT nor `HybridMCMD` folds
-  coordinates back, so in long MD runs without `WrapPeriodicHook` atoms that
-  drifted about a cell length apart in unwrapped coordinates lost their
-  minimum-image pair: UMA silently dropped those interactions and atoms could
-  collapse onto each other (seen in Au-Pt SGC-NPT at 1200-1400 K, where every
-  collapsed pair needed an image offset beyond +-1). `adapt_input` now shifts
-  each atom by whole lattice vectors along its system's periodic directions,
-  on a copy handed to fairchem only: `data.positions` keeps its continuous
-  coordinates, non-periodic (vacuum) directions are left alone, and gradients
-  pass through unchanged. Energies, forces and stress are unchanged for
-  correctly wrapped inputs.
-- **MC moves left atomic masses on the old species.** `SGC`, `VCSGC` and
-  `Kawasaki` change `atomic_numbers` but never touched `atomic_masses`, so any
-  dynamics run after an accepted move -- `HybridMCMD.run` or a hand-written
-  MC/MD loop -- integrated a transmuted or swapped atom with its previous
-  species' mass (NPT/NVT read `atomic_masses` directly). `BaseMonteCarlo` now
-  sets the mass of every atom whose species changed to its new species' mass,
-  in `post_update`, so every driver path gets it. Per-species masses are taken
-  from the batch when the sampler first sees it (custom masses such as
-  deuterium are kept and move with the species); species absent from it use the
-  periodic-table mass; unchanged atoms are never touched. `atomic_masses` is now
-  one of the samplers' `_mutable_fields`, so masked graphs keep theirs.
-  `benchmark/hybrid_sgc_npt/run_campaign.py` no longer needs its
-  `_refresh_masses_after_transmutation` workaround.
 
 - Cap `plotext<6`: plotext 6 removed `clf()`, which hooks/reporting and the
   training CLI call; fresh resolves were silently installing 6.x and breaking

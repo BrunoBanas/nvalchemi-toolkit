@@ -196,8 +196,7 @@ be skippable with the `NVALCHEMI_SPHINX_BUILD` flag (see `docs/conf.py`)
   per graph per step, sync-free acceptance, masses follow species.
 - `nvalchemi/hybrid/`: `HybridMCMD`, alternating MC and MD blocks on one batch.
 - `nvalchemi/scheduling/`: `SimulationBatchPlanner` (measured batch width, GPU
-  waves) and `CampaignSpec` / `CampaignScheduler` / `FinalStateStore`
-  (dependency-ordered, restartable state-point campaigns).
+  waves).
 - `nvalchemi/enhanced_sampling/`: bias potentials (metadynamics, ABF,
   umbrella), collective variables, replica exchange.
 - `nvalchemi/csp/`, `nvalchemi/gen/`: crystal-structure prediction and
@@ -216,7 +215,7 @@ that should not import optional model backends.
 
 ## Setting Up a New Simulation
 
-Compose existing pieces; do not copy-paste loops out of `benchmark/` scripts.
+Compose existing pieces; do not copy-paste loops out of `benchmark/` scripts or examples.
 
 1. **Structure**: `AtomicData.from_atoms(ase_atoms)` per system, then
    `Batch.from_data_list([...])`. Independent replicas or state points share one
@@ -239,11 +238,9 @@ Compose existing pieces; do not copy-paste loops out of `benchmark/` scripts.
 | NVE / NVT / NPT MD | `NVE`, `NVTLangevin`, `NVTNoseHoover`, `NPT`, `initialize_velocities` | `examples/basic/04_*`, `05_*`, `examples/intermediate/03_*` |
 | Many structures through stages | `FusedStage` (`a + b`), `SizeAwareSampler`, sinks | `examples/intermediate/01_*`, `04_*` |
 | Fixed-composition MC | `Kawasaki` (neighbour swaps), `NonlocalSwap` | `docs/userguide/dynamics_simulations.md` "Monte Carlo" |
-| Open-composition MC | `SGC` (Δμ), `VCSGC` (target c, inside gaps) | same; `nvalchemi-uma-submission` skill |
+| Open-composition MC | `SGC` (Δμ), `VCSGC` (target c, inside gaps) | same |
 | MC + MD (e.g. SGC-NPT) | `HybridMCMD(mc, md, mc_steps, md_steps, mc_energy_only=True)` | `examples/advanced/17_uma_hybrid_sgc_npt.py` |
-| Batch width, multi-GPU waves | `SimulationBatchPlanner.profile` / `recommend_width` / `assign_runs` | `benchmark/uma_efficiency/plan_run.py` (UMA, no GPU needed) |
-| Restartable T / Δμ campaigns | `CampaignSpec` (`cooling_from_reference`, `delta_mu_scan_*`), `CampaignScheduler`, `FinalStateStore` | `benchmark/hybrid_sgc_npt/run_campaign.py` |
-| Phase boundaries from SGC data | analysis + eq. 29 tracer | `nvalchemi-sgc-phase-boundary` skill |
+| Batch width, multi-GPU waves | `SimulationBatchPlanner.profile` / `recommend_width` / `assign_runs` | `examples/advanced/17_uma_hybrid_sgc_npt.py` |
 | Reaction paths | `nvalchemi.dynamics.mep` | `nvalchemi-mep` skill, `examples/advanced/11_*` |
 | Biased / enhanced sampling | `nvalchemi.enhanced_sampling` | `examples/advanced/12_*`-`16_*` |
 | New integrator or MC move | subclass `BaseDynamics` / `BaseMonteCarlo` | `nvalchemi-dynamics-implementation` skill |
@@ -261,29 +258,16 @@ Invariants that are easy to get wrong:
   `mc_energy_only=True` (or `model.model_config.active_outputs = {"energy"}` for
   MC-only runs) lets `UMAWrapper` skip the forces/stress backward.
 - UMA settings: never `merge_mole=True` when composition changes (SGC, VC-SGC)
-  or batched walkers differ; compile only for long MD runs. Read
-  `nvalchemi-uma-submission` before sizing a UMA job.
-- Persist final states with `FinalStateStore` and resume through
-  `CampaignScheduler`, which rebuilds completion from the files on disk.
+  or batched walkers differ; compile only for long MD runs (see
+  `docs/userguide/dynamics_simulations.md`, UMA settings for Monte Carlo).
 - Exercise new code on CPU with `DemoModelWrapper` + `DemoDynamics` (see
   `test/hybrid/test_scheduler.py`) before spending GPU time.
 
 ## Benchmarks
 
-`benchmark/distributed/` (upstream) measures domain-decomposed inference and
-MD. The fork's directories are research drivers and the measurements behind
-the UMA skills:
-
-- `benchmark/uma_efficiency/`: UMA cost/memory calibration, planner
-  (`plan_run.py`), adaptable `driver_template.py` + `job_template.sbatch`.
-- `benchmark/hybrid_sgc_npt/`: Au-Pt SGC/VC-SGC-NPT campaigns, Δμ ladders,
-  boundary tracer, free-energy and melting-point workflows. `run_campaign.py`
-  is the campaign CLI; `campaign_lib.py` holds the helpers every driver imports.
-- `benchmark/phase_boundary/`: isotherm analysis and the numpy-only tracer
-  self-test (`test_boundary_tracer.py`; writes to `--out`, never commit it).
-
-Each directory's `README.md` lists its files. Keep generated outputs
-(checkpoints, `tracer_selftest/`, efficiency matrices) out of git.
+`benchmark/distributed/` measures domain-decomposed inference and MD.
+Research drivers and campaign workflows do not belong in this repository;
+keep generated outputs out of git.
 
 ## Documentation
 
@@ -298,26 +282,34 @@ Each directory's `README.md` lists its files. Keep generated outputs
 
 ## Agent Skills
 
-Task-focused API guides live in `.claude/skills/<name>/SKILL.md`. They are
-plain Markdown, readable by any agent: before nontrivial work in an area
-below, read the matching `SKILL.md`. Authoring conventions and dependency
-chains are documented in `.claude/skills/README.md`.
+Agents working with `nvalchemi` read `skills/nvalchemi-toolkit/SKILL.md`
+first; it scopes the request and routes to one note per kind of task.
 
-| Skill | Use when |
-|-------|----------|
-| `nvalchemi-data-structures` | Building, batching, or grouping atomic systems; shape, dtype, or device errors |
-| `nvalchemi-data-storage` | Writing, reading, composing, or streaming Zarr-backed atomic data |
-| `nvalchemi-zarr-perf` | Tuning Dataset/DataLoader throughput or Zarr chunking |
-| `nvalchemi-model-wrapping` | Wrapping an MLIP or custom PyTorch model via `BaseModelMixin` |
-| `nvalchemi-training-api` | Training from scratch: strategy, losses, optimizers, validation, checkpoints; scaling to multi-GPU/multi-node (DDP) |
-| `nvalchemi-fine-tuning` | Adapting a pretrained model to new reference data |
-| `nvalchemi-distillation` | Distilling a teacher MLIP into a student: signals, labeling, on-policy, evaluation |
-| `nvalchemi-loss-api` | Choosing, weighting, masking, or implementing loss functions |
-| `nvalchemi-dynamics-api` | Any MD/relaxation/EOS simulation script or batched GPU pipeline |
-| `nvalchemi-dynamics-hooks` | Per-step callbacks: neighbor lists, convergence, logging |
-| `nvalchemi-mep` | Reaction paths and minimum-energy paths: interpolation, IDPP, batched NEB |
-| `nvalchemi-dynamics-implementation` | Implementing a new integrator, optimizer, or sampler class |
-| `nvalchemi-distributed` | Domain-decomposed multi-GPU simulations with `DomainParallel` |
-| `nvalchemi-reporting` | Progress dashboards, TensorBoard, or CSV observability |
-| `nvalchemi-uma-submission` | UMA inference settings, batch width, GPU memory and Slurm jobs for MC, MD or hybrid MC-MD |
-| `nvalchemi-sgc-phase-boundary` | Phase boundaries, coexistence Δμ or T-x lines from SGC Monte Carlo data |
+### Maintaining the skill
+
+The skill is one directory, `skills/nvalchemi-toolkit/`: `SKILL.md`, six
+notes under `references/`, and the evaluation set under `evals/`. Follow
+these rules when you edit it.
+
+- Frontmatter: `name` equals the directory name; `description` states when
+  the skill applies and when it does not; keep `license: Apache-2.0`.
+- Keep `SKILL.md` and each note under 500 lines. `SKILL.md` holds only what
+  applies to every request: scoping, the version check, routing, reuse, and
+  workspace rules.
+- Each note answers the same questions for its area: which docs page, API
+  page, and example cover the task; which component fits which need; how
+  the components connect; common mistakes; how to check the result.
+- Link to the published docs and to examples on GitHub at a fixed ref, never
+  to clone-relative paths. Link from `SKILL.md` to notes with relative paths.
+  Name the installed source module for each API, because the wheel ships no
+  docs or examples.
+- Keep code short (about 15 lines) and only for patterns agents get wrong.
+  Do not copy field tables, signatures, or full examples. Every import,
+  class, and argument in a snippet must exist in the source tree; run it
+  before you commit.
+- Named scientific procedures appear only as choices a user can make.
+- Never link to `evals/`, and never copy task names, scenarios, or expected
+  answers from `evals/` or from held-back tasks into the skill text.
+- If the docs miss something the skill needs, fix the docs too.
+- Run `uv run pre-commit run markdownlint -a` (`make lint` does not run
+  markdownlint) and check that the frontmatter parses as YAML.

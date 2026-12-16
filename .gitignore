@@ -112,7 +112,6 @@ wandb/
 
 # Slurm logs
 slurm-*.out
-benchmark/*/logs/
 
 # hpc/ is reserved for local, site-specific cluster deployment scripts
 # (accounts, allocations, environment paths); never track it here.
@@ -127,7 +126,3 @@ benchmark/*/logs/
 
 # macOS Finder metadata
 .DS_Store
-
-# Generated benchmark outputs (tracer self-test, efficiency matrices)
-tracer_selftest/
-efficiency_matrix/

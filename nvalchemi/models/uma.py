@@ -328,26 +328,6 @@ def _mole_layer_counts(predict_unit: Any) -> dict[str, int]:
 _DERIVATIVE_PROPERTIES: frozenset[str] = frozenset({"forces", "stress", "hessian"})
 
 
-def _coerce_setting(key: str, raw: str, hint: Any) -> Any:
-    """Convert the string *raw* to the type *hint* of ``InferenceSettings.<key>``."""
-    kinds = get_args(hint) if get_origin(hint) in (Union, UnionType) else (hint,)
-    lowered = raw.lower()
-    if lowered in {"none", "null"} and type(None) in kinds:
-        return None
-    if bool in kinds and lowered in {"true", "false"}:
-        return lowered == "true"
-    for kind in (int, float):
-        if kind in kinds:
-            with contextlib.suppress(ValueError):
-                return kind(raw)
-    if torch.dtype in kinds:  # a string here can only name a dtype
-        if isinstance(dtype := getattr(torch, raw, None), torch.dtype):
-            return dtype
-    elif str in kinds:
-        return raw
-    raise ValueError(f"inference_settings {key}={raw!r} does not fit its type {hint}")
-
-
 def _resolve_inference_settings(settings: Any) -> Any:
     """Turn a ``key=value`` spec into ``InferenceSettings``; pass anything else through.
 
@@ -389,6 +369,26 @@ def _resolve_inference_settings(settings: Any) -> Any:
             )
         fields[key] = _coerce_setting(key, raw, hints[key])
     return InferenceSettings(**fields)
+
+
+def _coerce_setting(key: str, raw: str, hint: Any) -> Any:
+    """Convert the string *raw* to the type *hint* of ``InferenceSettings.<key>``."""
+    kinds = get_args(hint) if get_origin(hint) in (Union, UnionType) else (hint,)
+    lowered = raw.lower()
+    if lowered in {"none", "null"} and type(None) in kinds:
+        return None
+    if bool in kinds and lowered in {"true", "false"}:
+        return lowered == "true"
+    for kind in (int, float):
+        if kind in kinds:
+            with contextlib.suppress(ValueError):
+                return kind(raw)
+    if torch.dtype in kinds:  # a string here can only name a dtype
+        if isinstance(dtype := getattr(torch, raw, None), torch.dtype):
+            return dtype
+    elif str in kinds:
+        return raw
+    raise ValueError(f"inference_settings {key}={raw!r} does not fit its type {hint}")
 
 
 @dataclass(frozen=True)
@@ -463,11 +463,13 @@ def _fold_into_cell(
     Each atom is moved by the integer lattice shift that brings its fractional
     coordinate into ``[0, 1)`` along every periodic direction of its system
     (a coordinate of exactly 1.0 maps to 0.0); non-periodic directions are left
-    untouched. The shift is computed under ``no_grad`` and applied as a
-    constant, so gradients through *pos* pass unchanged, and *pos* itself is
-    not modified. Batched, sync-free and free of data-dependent control flow,
-    so it traces under ``torch.compile``. Systems whose cell is singular (e.g.
-    a zero placeholder cell) get no shift.
+    untouched. Only the integer image counts are detached; the shift is applied
+    through *cell*, so a strained cell (autograd stress) moves folded atoms
+    with the lattice. Gradients through *pos* pass unchanged and *pos* itself
+    is not modified.
+    Batched, sync-free and free of data-dependent control flow, so it traces
+    under ``torch.compile``. Systems whose cell is singular (e.g. a zero
+    placeholder cell) get no shift.
 
     Parameters
     ----------
@@ -495,8 +497,7 @@ def _fold_into_cell(
         n_images = torch.floor(frac)
         keep = pbc[batch_idx] & torch.isfinite(n_images).all(dim=-1, keepdim=True)
         n_images = torch.where(keep, n_images, torch.zeros_like(n_images))
-        shift = torch.einsum("ni,nij->nj", n_images, cell[batch_idx])
-    return pos - shift
+    return pos - torch.einsum("ni,nij->nj", n_images, cell[batch_idx])
 
 
 # Fixed-shape caps for compiled MD. fairchem's compiled graph needs static
@@ -1960,16 +1961,15 @@ class UMAWrapper(nn.Module, BaseModelMixin):
         ``data.positions.device``, preserving GPU residency and autograd.
         ``edge_index`` is left empty ``(2, 0)`` so fairchem's ``MLIPPredictUnit``
         rebuilds the graph internally, matching the default ``FAIRChemCalculator``
-        path (``r_edges=False``), so outputs are equivalent. As in
-        ``FAIRChemCalculator``, zero lattice vectors are completed with unit
-        vectors (so 1D and 2D systems have a valid cell) and positions are
+        path (``r_edges=False``). For OMol, missing cell and PBC mean a
+        nonperiodic molecule; when a cell is supplied without PBC, PBC defaults
+        to periodic. Other tasks default missing PBC to periodic. As in
+        ``FAIRChemCalculator``, zero vectors of a supplied cell are completed
+        with unit vectors (so 1D and 2D systems have a valid cell) and positions are
         folded into the cell along periodic directions; ``data.positions`` is
-        not modified. For OMol, missing cell and PBC mean a nonperiodic
-        molecule; when a cell is supplied without PBC, PBC defaults to
-        periodic. Other tasks default missing PBC to periodic. Charge/spin
-        default per the ASE-calculator convention (per-system LongTensors; OMol
-        spin defaults to the closed-shell singlet, while other tasks default to
-        0) unless provided on the batch.
+        not modified. Charge/spin default per the ASE-calculator convention
+        (per-system LongTensors; OMol spin defaults to the closed-shell singlet,
+        while other tasks default to 0) unless provided on the batch.
 
         Parameters
         ----------
@@ -2013,11 +2013,9 @@ class UMAWrapper(nn.Module, BaseModelMixin):
         if cell is None:
             cell = torch.zeros(n_systems, 3, 3, dtype=target_dtype, device=device)
         else:
-            cell = cell.to(target_dtype)
-        # Zero lattice vectors (1D/2D systems, molecules) would give fairchem's
-        # graph builder a zero volume and make the fold below a no-op; complete
-        # them as fairchem's own ``from_ase`` does.
-        cell = _complete_cell(cell.reshape(n_systems, 3, 3))
+            # Zero lattice vectors (1D/2D slabs) make the cell singular; complete
+            # them as fairchem's ``from_ase`` does.
+            cell = _complete_cell(cell.to(target_dtype).reshape(n_systems, 3, 3))
 
         pbc = getattr(data, "pbc", None)
         if pbc is None:
@@ -2028,18 +2026,9 @@ class UMAWrapper(nn.Module, BaseModelMixin):
         else:
             pbc = pbc.to(torch.bool)
 
-        # Fold positions into the cell before fairchem builds its periodic
-        # graph. Its builder (core/graph/radius_graph_pbc.py) scans only image
-        # offsets of +-ceil(cutoff * inverse plane spacing) around the positions
-        # it is given, so it relies on wrapped input -- fairchem's own
-        # AtomicData.from_ase wraps first. MD positions here are continuous
-        # (MD integrators never fold them back; WrapPeriodicHook is opt-in),
-        # and once two atoms drift about a cell length apart their minimum image
-        # is never generated: the interaction silently vanishes and atoms can
-        # collapse onto each other. Whole-lattice-vector shifts leave energy,
-        # forces and stress unchanged; ``data.positions`` keeps its continuous
-        # coordinates.
-        if getattr(data, "cell", None) is not None:
+        # fairchem's graph builder scans only nearby images, so it needs wrapped
+        # positions; MD keeps them continuous. Fold a copy; ``data`` is untouched.
+        if has_cell:
             pos = _fold_into_cell(pos, cell, pbc, batch_idx)
 
         # charge/spin: the typed AtomicData fields are float (B, 1); fairchem
@@ -2132,12 +2121,7 @@ class UMAWrapper(nn.Module, BaseModelMixin):
             out["energy"] = energy
         if "forces" in active:
             out["forces"] = raw["forces"]
-        cellless_omol = (
-            self.task_name == "omol"
-            and data is not None
-            and getattr(data, "cell", None) is None
-        )
-        if "stress" in active and "stress" in raw and not cellless_omol:
+        if "stress" in active and "stress" in raw and not self._cellless_omol(data):
             stress = raw["stress"]
             if stress.dim() == 2 and stress.shape[-1] == 9:
                 # fairchem sometimes flattens stress; reshape to (n, 3, 3).
@@ -2218,42 +2202,6 @@ class UMAWrapper(nn.Module, BaseModelMixin):
             and getattr(data, "cell", None) is None
         )
 
-    def _apply_derivatives(
-        self, tables: _DerivativeTables, forces: bool, stress: bool
-    ) -> None:
-        """Set every head's derivative flags and rebuild the task tables to match.
-
-        Applied to the live model each time, since fairchem can swap model
-        internals mid-run (2.22's merge_mole fallback rebuilds an unmerged
-        model after the first composition change).
-        """
-        configs = self._regress_configs()
-        for config in configs:
-            config.forces = forces
-            config.stress = stress
-        produced = {"forces"} if forces else set()
-        if stress:
-            produced.add("stress")
-        if any(getattr(config, "hessian", False) for config in configs):
-            produced.add("hessian")  # hessians are not gated; keep their tasks
-
-        def keep(task: Any) -> bool:
-            prop = getattr(task, "property", None)
-            return prop not in _DERIVATIVE_PROPERTIES or prop in produced
-
-        # Rebuild both tables from the snapshot, in place: other fairchem objects
-        # hold references to these same dict/list objects.
-        inner = self._fairchem_model()
-        live_tasks, dataset_to_tasks = inner._tasks, inner._dataset_to_tasks
-        live_tasks.clear()
-        live_tasks.update(
-            {name: task for name, task in tables.tasks.items() if keep(task)}
-        )
-        for name, task_list in tables.dataset_to_tasks.items():
-            dataset_to_tasks.setdefault(name, [])[:] = [
-                task for task in task_list if keep(task)
-            ]
-
     @contextlib.contextmanager
     def _gated_derivatives(
         self, data: AtomicData | Batch | None = None
@@ -2296,6 +2244,42 @@ class UMAWrapper(nn.Module, BaseModelMixin):
             yield
         finally:
             self._apply_derivatives(tables, tables.forces, tables.stress)
+
+    def _apply_derivatives(
+        self, tables: _DerivativeTables, forces: bool, stress: bool
+    ) -> None:
+        """Set every head's derivative flags and rebuild the task tables to match.
+
+        Applied to the live model each time, since fairchem can swap model
+        internals mid-run (2.22's merge_mole fallback rebuilds an unmerged
+        model after the first composition change).
+        """
+        configs = self._regress_configs()
+        for config in configs:
+            config.forces = forces
+            config.stress = stress
+        produced = {"forces"} if forces else set()
+        if stress:
+            produced.add("stress")
+        if any(getattr(config, "hessian", False) for config in configs):
+            produced.add("hessian")  # hessians are not gated; keep their tasks
+
+        def keep(task: Any) -> bool:
+            prop = getattr(task, "property", None)
+            return prop not in _DERIVATIVE_PROPERTIES or prop in produced
+
+        # Rebuild both tables from the snapshot, in place: other fairchem objects
+        # hold references to these same dict/list objects.
+        inner = self._fairchem_model()
+        live_tasks, dataset_to_tasks = inner._tasks, inner._dataset_to_tasks
+        live_tasks.clear()
+        live_tasks.update(
+            {name: task for name, task in tables.tasks.items() if keep(task)}
+        )
+        for name, task_list in tables.dataset_to_tasks.items():
+            dataset_to_tasks.setdefault(name, [])[:] = [
+                task for task in task_list if keep(task)
+            ]
 
     # ------------------------------------------------------------------
     # forward
